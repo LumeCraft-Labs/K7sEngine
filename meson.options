@@ -1,0 +1,12 @@
+option(
+  'ort-root',
+  type: 'string',
+  value: '',
+  description: '已解压的 Microsoft.ML.OnnxRuntime.DirectML 包根目录',
+)
+option(
+  'toolchain-runtime-dir',
+  type: 'string',
+  value: '',
+  description: 'Clang64 运行时 DLL 所在目录',
+)

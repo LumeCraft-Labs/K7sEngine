@@ -1,7 +1,8 @@
 param(
     [ValidateSet("debug", "debugoptimized", "release", "minsize")]
     [string]$BuildType = "release",
-    [switch]$FetchDependencies
+    [switch]$FetchDependencies,
+    [switch]$DmlOnly
 )
 
 $ErrorActionPreference = "Stop"
@@ -9,11 +10,26 @@ $root = Split-Path -Parent $PSScriptRoot
 $dependencyRoot = Join-Path $root ".deps\onnxruntime-v1.32.0"
 $dependencyHeader =
     Join-Path $dependencyRoot "build\native\include\onnxruntime_c_api.h"
+$dependencyCudaProvider =
+    Join-Path $dependencyRoot `
+        "runtimes\win-x64\native\onnxruntime_providers_cuda.dll"
+$dependencyCudaManifest =
+    Join-Path $dependencyRoot `
+        "runtimes\win-x64\native\cuda-runtime.txt"
 $buildRoot = Join-Path $root "build"
 $installRoot = Join-Path $buildRoot "install"
 
-if ($FetchDependencies -or -not (Test-Path $dependencyHeader)) {
-    & (Join-Path $PSScriptRoot "fetch_onnxruntime_dml.ps1")
+if ($FetchDependencies -or
+    -not (Test-Path $dependencyHeader) -or
+    (-not $DmlOnly -and
+     (-not (Test-Path $dependencyCudaProvider) -or
+      -not (Test-Path $dependencyCudaManifest)))) {
+    $fetchArguments = @()
+    if (-not $DmlOnly) {
+        $fetchArguments += "-EnableCuda"
+    }
+    & (Join-Path $PSScriptRoot "fetch_onnxruntime_dml.ps1") `
+        @fetchArguments
 }
 
 $meson = (Get-Command meson -ErrorAction SilentlyContinue).Source
@@ -77,6 +93,7 @@ if ((Test-Path $buildRoot) -and -not (Test-Path $mesonCoreData)) {
 $env:CC = $compiler
 $env:CXX = $compilerxx
 $env:PATH = "$toolchainDirectory;$env:PATH"
+$ortCudaEnabled = if ($DmlOnly) { "false" } else { "true" }
 
 $setupArguments = @(
     "setup",
@@ -86,6 +103,7 @@ $setupArguments = @(
     "--buildtype=$BuildType",
     "--prefix=$installRoot",
     "-Dort-root=$dependencyRoot",
+    "-Dort-cuda=$ortCudaEnabled",
     "-Dtoolchain-runtime-dir=$toolchainDirectory"
 )
 if (Test-Path $mesonCoreData) {
@@ -104,6 +122,50 @@ if ($LASTEXITCODE -ne 0) {
 if ($LASTEXITCODE -ne 0) {
     throw "Meson 测试失败"
 }
+
+$installBin = Join-Path $installRoot "bin"
+New-Item -ItemType Directory -Force $installBin | Out-Null
+$currentCudaRuntimeNames = @()
+if (-not $DmlOnly) {
+    $currentCudaRuntimeNames = @(
+        Get-Content $dependencyCudaManifest
+    )
+    $currentCudaRuntimeNames +=
+        "onnxruntime_providers_cuda.dll"
+}
+$knownCudaRuntimeNames = @(
+    "onnxruntime_providers_cuda.dll",
+    "cudart64_13.dll",
+    "cublas64_13.dll",
+    "cublasLt64_13.dll",
+    "cudnn64_9.dll",
+    "cudnn_graph64_9.dll",
+    "cudnn_heuristic64_9.dll",
+    "cudnn_ops64_9.dll",
+    "cudnn_engines_precompiled64_9.dll",
+    "cudnn_engines_runtime_compiled64_9.dll",
+    "cudnn_engines_tensor_ir64_9.dll",
+    "cudnn_adv64_9.dll",
+    "cudnn_cnn64_9.dll",
+    "cudnn_ext64_9.dll",
+    "cufft64_12.dll",
+    "curand64_10.dll",
+    "cusolver64_12.dll",
+    "cusparse64_12.dll",
+    "nvfatbin_130_0.dll",
+    "nvJitLink_130_0.dll",
+    "nvrtc64_130_0.dll",
+    "nvrtc-builtins64_135.dll",
+    "nvvm64_40_0.dll"
+)
+foreach ($name in $knownCudaRuntimeNames) {
+    if ($currentCudaRuntimeNames -notcontains $name) {
+        Remove-Item -LiteralPath `
+            (Join-Path $installBin $name) `
+            -Force -ErrorAction SilentlyContinue
+    }
+}
+
 & $meson install -C $buildRoot
 if ($LASTEXITCODE -ne 0) {
     throw "Meson 安装失败"

@@ -139,6 +139,19 @@ int32_t parseBackend(const std::string &value) {
     throw std::runtime_error("backend must be dml, cuda, or trt");
 }
 
+const char *backendName(int32_t backend) {
+    switch (backend) {
+    case K7SENGINE_BACKEND_DML:
+        return "dml";
+    case K7SENGINE_BACKEND_CUDA:
+        return "cuda";
+    case K7SENGINE_BACKEND_TENSORRT:
+        return "trt";
+    default:
+        return "unknown";
+    }
+}
+
 int32_t parsePixelFormat(const std::string &value) {
     if (value == "rgb24") {
         return K7SENGINE_PIXEL_FORMAT_RGB24;
@@ -549,7 +562,7 @@ int inspect(const CliOptions &options) {
     }
     std::cout
         << "model=" << options.model << '\n'
-        << "backend=dml\n"
+        << "backend=" << backendName(options.backend) << '\n'
         << "input_channels=" << info.input_channels << '\n'
         << "output_channels=" << info.output_channels << '\n'
         << "temporal_frames=" << info.temporal_frames << '\n'

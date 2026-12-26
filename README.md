@@ -3,16 +3,17 @@
 K7sEngine 是独立的原生 ONNX 视频超分辨率推理引擎，提供 C ABI 和
 `k7se` 命令行工具。
 
-当前版本实现 ONNX Runtime DirectML 后端。CUDA、TensorRT 和补帧属于预留接口，
+当前版本实现 ONNX Runtime DirectML 和 CUDA 后端；TensorRT 和补帧仍为预留接口，
 调用时会明确返回 `K7SENGINE_NOT_IMPLEMENTED`。
-DirectML 后端固定使用本地源码编译的 ONNX Runtime **v1.32.0**，commit 为
+两个 GPU 后端固定使用本地源码编译的同一份 ONNX Runtime **v1.32.0**，commit 为
 `fab30a46491a40f5e4c968b80e8a59acbbb91b53`，不再通过旧版 NuGet Runtime。
 
 ## 支持范围
 
 - Windows 11 x64（build 22000 或更高版本）；
-- DirectML GPU；
-- ONNX Runtime DirectML v1.32.0（本地源码构建）；
+- DirectML GPU，或支持 CUDA 13.5 的 NVIDIA GPU；
+- ONNX Runtime DirectML/CUDA v1.32.0（本地源码构建）；
+- CUDA 13.5.0 与 cuDNN 9.29.0.40 运行时随安装包分发；
 - zimg；
 - C23/C++23。
 
@@ -24,30 +25,47 @@ DirectML 后端固定使用本地源码编译的 ONNX Runtime **v1.32.0**，comm
 Clang/Clang++，不存在时使用 UCRT64 GCC/G++；工程固定使用 C23 编译 C 文件，
 使用 C++23 编译 C++ 文件，并根据实际编译器打包对应运行时 DLL。
 ONNX Runtime 的依赖源码构建需要 Visual Studio 2022 x64、Windows 11 SDK、
-Git、uv 和可用的本机代理。
+Git、uv 和可用的本机代理。CUDA 13.5 不是从本机工具链读取，而是从 NVIDIA
+官方 redistributable 固定下载；cuDNN 9.29.0.40 同样下载并固定。最终用户
+不需要安装 CUDA Toolkit 或 cuDNN。
 
 ```powershell
 Set-ExecutionPolicy -Scope Process Bypass
-.\scripts\fetch_onnxruntime_dml.ps1
+.\scripts\fetch_onnxruntime_dml.ps1 -EnableCuda
 .\scripts\build.ps1
 ```
 
 `fetch_onnxruntime_dml.ps1` 会固定检出 ONNX Runtime v1.32.0，下载 DirectML
-1.15.4、CppWinRT 和 protobuf 官方 NuGet 依赖，使用 Visual Studio 2022
-Release/x64 配置编译共享 DLL，并将头文件和运行时阶段到
+1.15.4、CppWinRT 和 protobuf 官方 NuGet 依赖。指定 `-EnableCuda` 时，还会
+固定下载 CUDA 13.5.0 redistributable 与 cuDNN 9.29.0.40，使用 Visual Studio
+2022 x64 MSVC/Ninja Release 配置同时编译 DML/CUDA provider，并将头文件和运行时阶段到
 `.deps/onnxruntime-v1.32.0`。只重新编译时可通过 `-Parallel` 调整并行度；
 版本号不接受覆盖。
 
 `build.ps1` 会调用 Meson 完成 configure、compile、test 和 install。
 构建环境需要通过 pkg-config 提供 zimg。构建会把 ONNX Runtime DirectML、
-ONNX Runtime provider、DirectML 和 zimg DLL 复制到引擎旁边。默认安装目录为
-`build/install/`，其中包含 `K7sEngine.dll`、CLI、导入库和公开头文件。
+ONNX Runtime shared/CUDA provider、DirectML、CUDA 13.5、cuDNN 9.29 和 zimg
+DLL 全部复制到引擎旁边。默认安装目录为 `build/install/`，其中包含
+`K7sEngine.dll`、CLI、导入库和公开头文件。只需要 DirectML 的纯 DML 构建
+可使用 `build.ps1 -DmlOnly`。
+
+CUDA 分发只包含当前超分算子路径实际需要的 runtime DLL：cudart、cuBLAS、
+cuBLASLt，以及 Conv/graph/heuristic/op 引擎对应的 cuDNN DLL；不会携带未使用的
+cuFFT、cuRAND、cuSOLVER、cuSPARSE、NVRTC/NVVM/JIT 工具链。
+
+安装目录的 `bin/licenses/` 会包含 K7sEngine MIT、ONNX Runtime MIT、
+DirectML 1.15.4、CUDA 13.5、cuDNN 9.29 和第三方声明。CUDA 许可只在
+`ort-cuda=true` 构建中打包。
+
+`onnxruntime.dll` 的加载顺序是：调用者通过 `runtime_path`/`--runtime`
+显式指定，其次为 `K7sEngine.dll` 同目录，最后为 `PATH`。显式运行时目录、
+引擎目录和 `PATH` 目录也依此顺序作为 CUDA/cuDNN 动态依赖搜索目录。
 
 ## 命令行
 
 ```powershell
 k7se inspect --model model.onnx
-k7se upscale input.ppm output.ppm --model model.onnx
+k7se upscale input.ppm output.ppm --model model.onnx --backend cuda
 ```
 
 命令行根据扩展名直接读取 `.jpg`、`.jpeg`、`.png`、`.webp` 和二进制 P6 PPM。
@@ -104,14 +122,14 @@ GBRP8/YUV native sampling。mpv 默认 `efficient`。原始 planar 文件按 Y�
 
 优先由模型作者从训练框架直接导出原生 FP16 ONNX；没有训练源码时，再使用
 Microsoft Olive、`onnxconverter-common` 等受维护的专业 ONNX 转换工具。转换时
-建议保留图输入/输出为 FP32，并只把有 FP16 DirectML 实现的内部算子和权重转换为
+建议保留图输入/输出为 FP32，并只把目标 provider 中有验证过 FP16 实现的内部算子和权重转换为
 FP16；`Resize`、`Upsample`、`ReduceMean`、`GridSample` 及自定义算子等需要保留
-在 FP32，直到它们在目标 ONNX Runtime/DirectML 版本上验证通过。
+在 FP32，直到它们在目标 ONNX Runtime/DirectML/CUDA 版本上验证通过。
 
 转换结果不能只看文件大小或速度，至少完成以下验证：
 
 1. 使用 `onnx.checker.check_model` 检查静态图；
-2. 在目标版本的 ONNX Runtime DirectML 中加载并完整运行；
+2. 在目标版本的 ONNX Runtime DirectML/CUDA 中加载并完整运行；
 3. 对同一输入比较 FP32、转换后模型和原生 FP16 模型的最大误差、PSNR 与
    实际画面，重点检查热点、暗部和插值边缘；
 4. 在完整视频链路中确认没有逐帧漂移、类型不匹配或仅在冷启动时出现的失败。
@@ -133,6 +151,11 @@ FP16；`Resize`、`Upsample`、`ReduceMean`、`GridSample` 及自定义算子等
 - `YUV444P16`：三个同尺寸的 16-bit Y/U/V 平面；
 - `YUVA444P8`：四个同尺寸的 8-bit Y/U/V/A 平面；
 - `YUVA444P16`：四个同尺寸的 16-bit Y/U/V/A 平面。
+
+后端性能取决于模型图。DirectML 能把包含逐通道 `PRelu`、Resize 和像素重排
+的静态超分图整图融合；CUDA EP 对不支持激活融合的节点仍按独立 kernel
+执行。对这类大量高分辨率中间张量模型，DML 可能快于 CUDA；CUDA 的优势
+更常出现在 cuDNN 能融合或有现成优化 kernel 的图结构中。
 
 输入可以是任意上述格式，输出通过 `K7sEngine_OutputOptions.pixel_format`
 显式选择。模型没有 alpha 输出，因此 alpha 从时域窗口中心帧双线性重采样；
@@ -156,10 +179,14 @@ K7sEngine 的所有像素格式、位深、range、YUV↔RGB、subsampling、alp
 
 `K7sEngine_CreateOptions.input_width/input_height` 应在已知输入尺寸时同时
 设置。引擎会先通过仅 CPU 的元数据 session 读取动态符号，再创建固定尺寸的
-DirectML session；这样不会先创建并丢弃一个动态 DML session。两个字段都为
+DirectML/CUDA session；这样不会先创建并丢弃一个动态 GPU session。两个字段都为
 零时，创建仍可用于读取模型元数据，首个 `K7sEngine_Process` 会在推理前完成
 固定尺寸初始化。初始化只创建并缓存静态 input/output tensor，不再用零输入
-额外执行一轮或两轮预热；首个真实帧直接驱动 DirectML graph。
+额外执行一轮或两轮预热；首个真实帧直接驱动 provider graph。CUDA 后端为每个
+session 缓存 pinned host staging tensor、device input/output tensor 和独立 CUDA
+stream；H2D、ORT 计算与 D2H 在同一 stream 上异步提交，仅在该 stream 完成后
+读取输出。run-level provider 同步关闭，模型常量与中间 tensor 由 CUDA
+provider 在 GPU arena 管理。
 
 模型约定：
 
@@ -173,8 +200,10 @@ DirectML session；这样不会先创建并丢弃一个动态 DML session。两�
 帧，调用方需要负责首尾边界补齐。
 
 配套的 `mpv-pk` 已实现 `vf=k7e`。默认使用 `quality=efficient`、两个并发推理流并保持帧顺序，
-可通过 `streams` 调整；`threads` 仍只控制 ONNX Runtime 的 intra/inter-op
-线程数。mpv 读取首帧尺寸后才创建固定尺寸 DML session；已完成但等待顺序
+可通过 `streams` 调整。`backend=dml` 与 `backend=cuda` 共享同一个 ABI 和像素
+转换链路，`device` 选择 DirectML/CUDA 设备索引；`threads` 只控制 ONNX Runtime
+的 intra/inter-op
+线程数。mpv 读取首帧尺寸后才创建固定尺寸 GPU session；已完成但等待顺序
 输出的帧不会继续占用 GPU stream，队列只保留一个额外的有序等待槽。
 mpv 输入不需要预先限制为上述格式，而是通过
 与 `vf=format` 相同的 `mp_autoconvert` 转换链接受其支持的软/硬件格式。三通道

@@ -2,7 +2,13 @@ option(
   'ort-root',
   type: 'string',
   value: '',
-  description: 'v1.32.0 ONNX Runtime DirectML 源码构建产物根目录',
+  description: 'v1.32.0 ONNX Runtime DirectML/CUDA 源码构建产物根目录',
+)
+option(
+  'ort-cuda',
+  type: 'boolean',
+  value: true,
+  description: '打包并要求 ONNX Runtime CUDA 13.5 provider 与运行时库',
 )
 option(
   'toolchain-runtime-dir',

@@ -7,6 +7,7 @@
 #include "k7sengine/k7sengine.h"
 
 #include "onnxruntime_c_api.h"
+#include "onnxruntime_run_options_config_keys.h"
 #include "dml_provider_factory.h"
 #include <zimg.h>
 
@@ -81,7 +82,8 @@ std::wstring utf8ToWide(const std::string &value) {
 }
 
 ModuleHandle loadModule(const std::wstring &path) {
-    return LoadLibraryW(path.c_str());
+    return LoadLibraryExW(
+        path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
 }
 
 void *resolveSymbol(ModuleHandle module, const char *name) {
@@ -119,6 +121,105 @@ std::wstring moduleDirectory() {
         path.resize(path.size() * 2);
     }
 }
+
+std::wstring moduleFileDirectory(ModuleHandle module) {
+    if (!module) {
+        return {};
+    }
+    std::vector<wchar_t> path(MAX_PATH, L'\0');
+    for (;;) {
+        const DWORD length = GetModuleFileNameW(
+            module, path.data(),
+            static_cast<DWORD>(path.size()));
+        if (length == 0) {
+            return {};
+        }
+        if (length < path.size() - 1) {
+            return std::filesystem::path(
+                       std::wstring(path.data(), length))
+                .parent_path()
+                .wstring();
+        }
+        path.resize(path.size() * 2);
+    }
+}
+
+std::wstring absolutePath(const std::wstring &path) {
+    return std::filesystem::absolute(path).lexically_normal().wstring();
+}
+
+std::wstring pathDirectory(const std::wstring &path) {
+    return std::filesystem::path(path).parent_path().wstring();
+}
+
+DLL_DIRECTORY_COOKIE addDllDirectory(const std::wstring &directory) {
+    if (directory.empty()) {
+        return nullptr;
+    }
+    return AddDllDirectory(absolutePath(directory).c_str());
+}
+
+ModuleHandle loadModuleFromPath(
+    const std::wstring &name,
+    std::vector<DLL_DIRECTORY_COOKIE> &cookies) {
+    DWORD length = GetEnvironmentVariableW(L"PATH", nullptr, 0);
+    if (length == 0) {
+        return nullptr;
+    }
+    std::wstring path_value(
+        static_cast<size_t>(length), L'\0');
+    length = GetEnvironmentVariableW(
+        L"PATH", path_value.data(), length);
+    if (length == 0) {
+        return nullptr;
+    }
+    path_value.resize(length);
+
+    size_t start = 0;
+    while (start <= path_value.size()) {
+        const size_t end = path_value.find(L';', start);
+        std::wstring directory = path_value.substr(
+            start, end == std::wstring::npos
+                       ? std::wstring::npos
+                       : end - start);
+        start = end == std::wstring::npos
+                    ? path_value.size() + 1
+                    : end + 1;
+        if (directory.empty()) {
+            continue;
+        }
+        const std::wstring candidate =
+            (std::filesystem::path(directory) / name).wstring();
+        if (GetFileAttributesW(candidate.c_str()) ==
+            INVALID_FILE_ATTRIBUTES) {
+            continue;
+        }
+        const auto cookie = addDllDirectory(directory);
+        ModuleHandle module = loadModule(candidate);
+        if (module) {
+            if (cookie) {
+                cookies.push_back(cookie);
+            }
+            return module;
+        }
+        if (cookie) {
+            RemoveDllDirectory(cookie);
+        }
+    }
+    return nullptr;
+}
+
+using CudaStreamCreateWithFlags =
+    int (*)(void **, unsigned int);
+using CudaStreamDestroy = int (*)(void *);
+using CudaMemcpyAsync =
+    int (*)(void *, const void *, size_t, int, void *);
+using CudaStreamSynchronize = int (*)(void *);
+using CudaSetDevice = int (*)(int);
+
+constexpr unsigned int cuda_stream_non_blocking = 1;
+constexpr int cuda_memcpy_host_to_device = 1;
+constexpr int cuda_memcpy_device_to_host = 2;
 #else
 using ModuleHandle = void *;
 
@@ -137,21 +238,68 @@ void closeModule(ModuleHandle module) {
 }
 #endif
 
-ModuleHandle loadRuntime(const char *runtime_path) {
+ModuleHandle loadRuntime(
+    const char *runtime_path
+#ifdef _WIN32
+    ,
+    std::vector<DLL_DIRECTORY_COOKIE> &cookies
+#endif
+) {
 #ifdef _WIN32
     if (runtime_path && runtime_path[0]) {
-        return loadModule(utf8ToWide(runtime_path));
+        const std::wstring candidate =
+            absolutePath(utf8ToWide(runtime_path));
+        const auto cookie =
+            addDllDirectory(pathDirectory(candidate));
+        ModuleHandle module = loadModule(candidate);
+        if (module) {
+            if (cookie) {
+                cookies.push_back(cookie);
+            }
+            const std::wstring engine_directory =
+                moduleDirectory();
+            if (!engine_directory.empty() &&
+                std::filesystem::path(engine_directory) !=
+                    std::filesystem::path(
+                        pathDirectory(candidate))) {
+                if (const auto fallback =
+                        addDllDirectory(engine_directory)) {
+                    cookies.push_back(fallback);
+                }
+            }
+            return module;
+        }
+        if (cookie) {
+            RemoveDllDirectory(cookie);
+        }
     }
 
     const std::wstring directory = moduleDirectory();
     if (!directory.empty()) {
         const std::wstring sibling =
             (std::filesystem::path(directory) / L"onnxruntime.dll").wstring();
+        const auto cookie = addDllDirectory(directory);
         if (ModuleHandle module = loadModule(sibling)) {
+            if (cookie) {
+                cookies.push_back(cookie);
+            }
             return module;
         }
+        if (cookie) {
+            RemoveDllDirectory(cookie);
+        }
     }
-    return loadModule(L"onnxruntime.dll");
+    const auto engine_dependency_cookie =
+        directory.empty() ? nullptr : addDllDirectory(directory);
+    ModuleHandle module = loadModuleFromPath(
+        L"onnxruntime.dll", cookies);
+    if (!module && engine_dependency_cookie) {
+        RemoveDllDirectory(engine_dependency_cookie);
+    } else if (engine_dependency_cookie) {
+        cookies.insert(
+            cookies.begin(), engine_dependency_cookie);
+    }
+    return module;
 #else
     const std::string path =
         runtime_path && runtime_path[0] ? runtime_path : "libonnxruntime.so";
@@ -713,14 +861,24 @@ struct InputFrameIdentity {
 
 struct K7sEngine_Session {
     ModuleHandle runtime = nullptr;
+#ifdef _WIN32
+    ModuleHandle cuda_runtime = nullptr;
+#endif
     const OrtApi *api = nullptr;
     OrtEnv *env = nullptr;
     OrtSessionOptions *session_options = nullptr;
     OrtSession *session = nullptr;
     OrtMemoryInfo *memory_info = nullptr;
     OrtAllocator *allocator = nullptr;
+    OrtMemoryInfo *tensor_memory_info = nullptr;
+    OrtAllocator *tensor_allocator = nullptr;
+    OrtMemoryInfo *device_tensor_memory_info = nullptr;
+    OrtAllocator *device_tensor_allocator = nullptr;
     OrtValue *cached_input_value = nullptr;
     OrtValue *cached_output_value = nullptr;
+    OrtValue *cached_device_input_value = nullptr;
+    OrtValue *cached_device_output_value = nullptr;
+    OrtRunOptions *run_options = nullptr;
     std::vector<int64_t> cached_input_dimensions;
     std::vector<int64_t> cached_output_dimensions;
     std::vector<int64_t> specialized_input_dimensions;
@@ -753,11 +911,34 @@ struct K7sEngine_Session {
     ZimgPlaneStorage reference_storage;
     ZimgPlaneStorage external_output_storage;
     std::mutex run_mutex;
-    bool dml_initialized = false;
+    bool provider_initialized = false;
+#ifdef _WIN32
+    std::vector<DLL_DIRECTORY_COOKIE> dll_directory_cookies;
+    void *cuda_stream = nullptr;
+    CudaStreamCreateWithFlags cuda_stream_create = nullptr;
+    CudaStreamDestroy cuda_stream_destroy = nullptr;
+    CudaMemcpyAsync cuda_memcpy_async = nullptr;
+    CudaStreamSynchronize cuda_stream_synchronize = nullptr;
+    CudaSetDevice cuda_set_device = nullptr;
+#endif
+    size_t cached_input_bytes = 0;
+    size_t cached_output_bytes = 0;
 
     void releaseTensorCache() {
         if (!api) {
             return;
+        }
+        if (cached_device_output_value) {
+            api->ReleaseValue(cached_device_output_value);
+            cached_device_output_value = nullptr;
+        }
+        if (cached_device_input_value) {
+            api->ReleaseValue(cached_device_input_value);
+            cached_device_input_value = nullptr;
+        }
+        if (run_options) {
+            api->ReleaseRunOptions(run_options);
+            run_options = nullptr;
         }
         if (cached_output_value) {
             api->ReleaseValue(cached_output_value);
@@ -772,6 +953,8 @@ struct K7sEngine_Session {
         cached_output_type =
             ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED;
         cached_input_frames.clear();
+        cached_input_bytes = 0;
+        cached_output_bytes = 0;
     }
 
     size_t reusableInputFramePrefix(
@@ -825,6 +1008,212 @@ struct K7sEngine_Session {
                    dimensions);
     }
 
+    OrtAllocator *inferenceAllocator() const {
+        return tensor_allocator ? tensor_allocator : allocator;
+    }
+
+#ifdef _WIN32
+    void cudaStatus(int error, const char *operation) const {
+        if (!error) {
+            return;
+        }
+        throwError(
+            std::string(operation) +
+            " failed with CUDA error " +
+            std::to_string(error));
+    }
+
+    void initializeCudaRuntime() {
+        const std::wstring runtime_directory =
+            moduleFileDirectory(runtime);
+        const std::wstring engine_directory =
+            moduleDirectory();
+        const std::array<std::wstring, 2> directories = {
+            runtime_directory,
+            engine_directory,
+        };
+        for (const auto &directory : directories) {
+            if (directory.empty()) {
+                continue;
+            }
+            const std::wstring candidate =
+                (std::filesystem::path(directory) /
+                 L"cudart64_13.dll").wstring();
+            if (GetFileAttributesW(candidate.c_str()) !=
+                INVALID_FILE_ATTRIBUTES) {
+                cuda_runtime = loadModule(candidate);
+                if (cuda_runtime) {
+                    break;
+                }
+            }
+        }
+        if (!cuda_runtime) {
+            cuda_runtime = loadModuleFromPath(
+                L"cudart64_13.dll",
+                dll_directory_cookies);
+        }
+        if (!cuda_runtime) {
+            throwError(
+                "failed to load bundled CUDA 13 runtime");
+        }
+        cuda_stream_create =
+            reinterpret_cast<CudaStreamCreateWithFlags>(
+                resolveSymbol(
+                    cuda_runtime,
+                    "cudaStreamCreateWithFlags"));
+        cuda_stream_destroy =
+            reinterpret_cast<CudaStreamDestroy>(
+                resolveSymbol(
+                    cuda_runtime,
+                    "cudaStreamDestroy"));
+        cuda_memcpy_async =
+            reinterpret_cast<CudaMemcpyAsync>(
+                resolveSymbol(
+                    cuda_runtime, "cudaMemcpyAsync"));
+        cuda_stream_synchronize =
+            reinterpret_cast<CudaStreamSynchronize>(
+                resolveSymbol(
+                    cuda_runtime,
+                    "cudaStreamSynchronize"));
+        cuda_set_device =
+            reinterpret_cast<CudaSetDevice>(
+                resolveSymbol(
+                    cuda_runtime, "cudaSetDevice"));
+        if (!cuda_stream_create ||
+            !cuda_stream_destroy ||
+            !cuda_memcpy_async ||
+            !cuda_stream_synchronize ||
+            !cuda_set_device) {
+            throwError(
+                "CUDA 13 runtime is missing required stream APIs");
+        }
+        cudaStatus(
+            cuda_set_device(device_id),
+            "select CUDA device");
+        cudaStatus(
+            cuda_stream_create(
+                &cuda_stream,
+                cuda_stream_non_blocking),
+            "create CUDA compute stream");
+    }
+#endif
+
+    size_t tensorByteCount(
+        const std::vector<int64_t> &dimensions,
+        ONNXTensorElementDataType type) const {
+        const size_t element_bytes =
+            type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16
+                ? sizeof(uint16_t)
+                : sizeof(float);
+        size_t count = 1;
+        for (const int64_t dimension : dimensions) {
+            if (dimension <= 0 ||
+                static_cast<uint64_t>(dimension) >
+                    std::numeric_limits<size_t>::max()) {
+                throwError("model tensor dimension is invalid");
+            }
+            const size_t value =
+                static_cast<size_t>(dimension);
+            if (count > std::numeric_limits<size_t>::max() /
+                            value) {
+                throwError("model tensor is too large");
+            }
+            count *= value;
+        }
+        if (count >
+            std::numeric_limits<size_t>::max() /
+                element_bytes) {
+            throwError("model tensor byte size is too large");
+        }
+        return count * element_bytes;
+    }
+
+    void runInference(
+        OrtValue *input_value,
+        OrtValue **output_value) {
+        const char *input_names[] = {
+            input_name.c_str(),
+        };
+        const char *output_names[] = {
+            output_name.c_str(),
+        };
+        if (backend == K7SENGINE_BACKEND_DML) {
+            status(
+                api->Run(
+                    session, nullptr,
+                    input_names, &input_value, 1,
+                    output_names, 1, output_value),
+                "run ONNX model");
+            return;
+        }
+
+#ifdef _WIN32
+        if (!cuda_stream ||
+            !cached_device_input_value ||
+            !cached_device_output_value ||
+            !run_options ||
+            !*output_value) {
+            throwError(
+                "CUDA inference cache is unavailable");
+        }
+        void *host_input = nullptr;
+        void *device_input = nullptr;
+        void *device_output = nullptr;
+        void *host_output = nullptr;
+        status(
+            api->GetTensorMutableData(
+                input_value, &host_input),
+            "read pinned input tensor data");
+        status(
+            api->GetTensorMutableData(
+                cached_device_input_value,
+                &device_input),
+            "read CUDA input tensor data");
+        status(
+            api->GetTensorMutableData(
+                cached_device_output_value,
+                &device_output),
+            "read CUDA output tensor data");
+        status(
+            api->GetTensorMutableData(
+                *output_value, &host_output),
+            "read pinned output tensor data");
+        cudaStatus(
+            cuda_memcpy_async(
+                device_input, host_input,
+                cached_input_bytes,
+                cuda_memcpy_host_to_device,
+                cuda_stream),
+            "copy CUDA input");
+        const OrtValue *device_input_values[] = {
+            cached_device_input_value,
+        };
+        OrtValue *device_output_values[] = {
+            cached_device_output_value,
+        };
+        status(
+            api->Run(
+                session, run_options,
+                input_names,
+                device_input_values, 1,
+                output_names, 1,
+                device_output_values),
+            "run CUDA ONNX model");
+        cudaStatus(
+            cuda_memcpy_async(
+                host_output, device_output,
+                cached_output_bytes,
+                cuda_memcpy_device_to_host,
+                cuda_stream),
+            "copy CUDA output");
+        cudaStatus(
+            cuda_stream_synchronize(cuda_stream),
+            "synchronize CUDA compute stream");
+#else
+        throwError("CUDA backend is unavailable");
+#endif
+    }
+
     void status(OrtStatus *error, const char *operation) const {
         if (!error) {
             return;
@@ -840,7 +1229,8 @@ struct K7sEngine_Session {
         throwError(message);
     }
 
-    OrtSessionOptions *createSessionOptions(bool enable_dml) {
+    OrtSessionOptions *createSessionOptions(
+        bool enable_provider) {
         OrtSessionOptions *options = nullptr;
         try {
             status(api->CreateSessionOptions(&options),
@@ -850,12 +1240,67 @@ struct K7sEngine_Session {
                    "set ONNX Runtime sequential execution");
             status(api->DisableMemPattern(options),
                    "disable ONNX Runtime memory pattern");
-            if (enable_dml) {
+            status(api->SetIntraOpNumThreads(
+                       options, thread_count),
+                   "set ONNX Runtime intra-op threads");
+            status(api->SetInterOpNumThreads(
+                       options, thread_count),
+                   "set ONNX Runtime inter-op threads");
+            if (enable_provider &&
+                backend == K7SENGINE_BACKEND_DML) {
                 status(
                     dml_api->SessionOptionsAppendExecutionProvider_DML(
                         options, device_id),
                     "enable DirectML execution provider");
-            } else {
+            } else if (enable_provider &&
+                       backend == K7SENGINE_BACKEND_CUDA) {
+                OrtCUDAProviderOptionsV2 *cuda_options = nullptr;
+                try {
+                    status(api->CreateCUDAProviderOptions(
+                               &cuda_options),
+                           "create ONNX Runtime CUDA provider options");
+                    const std::string device =
+                        std::to_string(device_id);
+                    const char *keys[] = {
+                        "device_id",
+                        "arena_extend_strategy",
+                        "use_tf32",
+                    };
+                    const char *values[] = {
+                        device.c_str(),
+                        "kSameAsRequested",
+                        "0",
+                    };
+                    status(api->UpdateCUDAProviderOptions(
+                               cuda_options, keys, values,
+                               std::size(keys)),
+                           "configure ONNX Runtime CUDA provider");
+#ifdef _WIN32
+                    if (!cuda_stream) {
+                        throwError(
+                            "CUDA compute stream is unavailable");
+                    }
+                    status(
+                        api->UpdateCUDAProviderOptionsWithValue(
+                            cuda_options,
+                            "user_compute_stream",
+                            cuda_stream),
+                        "set ONNX Runtime CUDA compute stream");
+#endif
+                    status(
+                        api->SessionOptionsAppendExecutionProvider_CUDA_V2(
+                            options, cuda_options),
+                        "enable CUDA execution provider");
+                    api->ReleaseCUDAProviderOptions(cuda_options);
+                    cuda_options = nullptr;
+                } catch (...) {
+                    if (cuda_options) {
+                        api->ReleaseCUDAProviderOptions(
+                            cuda_options);
+                    }
+                    throw;
+                }
+            } else if (!enable_provider) {
                 status(api->SetSessionGraphOptimizationLevel(
                            options, ORT_DISABLE_ALL),
                        "disable metadata session graph optimization");
@@ -869,15 +1314,62 @@ struct K7sEngine_Session {
         }
     }
 
+    void releaseTensorAllocator() {
+        if (!api) {
+            return;
+        }
+        if (device_tensor_allocator) {
+            api->ReleaseAllocator(
+                device_tensor_allocator);
+            device_tensor_allocator = nullptr;
+        }
+        if (device_tensor_memory_info) {
+            api->ReleaseMemoryInfo(
+                device_tensor_memory_info);
+            device_tensor_memory_info = nullptr;
+        }
+        if (tensor_allocator) {
+            api->ReleaseAllocator(tensor_allocator);
+            tensor_allocator = nullptr;
+        }
+        if (tensor_memory_info) {
+            api->ReleaseMemoryInfo(tensor_memory_info);
+            tensor_memory_info = nullptr;
+        }
+    }
+
     ~K7sEngine_Session() {
         if (!api) {
+#ifdef _WIN32
+            if (cuda_stream && cuda_stream_destroy) {
+                cuda_stream_destroy(cuda_stream);
+                cuda_stream = nullptr;
+            }
+            closeModule(cuda_runtime);
+            cuda_runtime = nullptr;
+#endif
             closeModule(runtime);
+#ifdef _WIN32
+            for (auto cookie = dll_directory_cookies.rbegin();
+                 cookie != dll_directory_cookies.rend(); ++cookie) {
+                if (*cookie) {
+                    RemoveDllDirectory(*cookie);
+                }
+            }
+#endif
             return;
         }
         releaseTensorCache();
+        releaseTensorAllocator();
         if (session) {
             api->ReleaseSession(session);
         }
+#ifdef _WIN32
+        if (cuda_stream && cuda_stream_destroy) {
+            cuda_stream_destroy(cuda_stream);
+            cuda_stream = nullptr;
+        }
+#endif
         if (memory_info) {
             api->ReleaseMemoryInfo(memory_info);
         }
@@ -887,7 +1379,19 @@ struct K7sEngine_Session {
         if (env) {
             api->ReleaseEnv(env);
         }
+#ifdef _WIN32
+        closeModule(cuda_runtime);
+        cuda_runtime = nullptr;
+#endif
         closeModule(runtime);
+#ifdef _WIN32
+        for (auto cookie = dll_directory_cookies.rbegin();
+             cookie != dll_directory_cookies.rend(); ++cookie) {
+            if (*cookie) {
+                RemoveDllDirectory(*cookie);
+            }
+        }
+#endif
     }
 
     TensorMetadata inspectTypeInfo(OrtTypeInfo *type_info) const {
@@ -1077,12 +1581,20 @@ struct K7sEngine_Session {
         }
     }
 
-    void createStaticDmlSession(uint32_t width, uint32_t height) {
+    void createStaticInferenceSession(
+        uint32_t width, uint32_t height) {
         OrtSessionOptions *new_options =
             createSessionOptions(true);
         OrtSession *new_session = nullptr;
+        OrtMemoryInfo *new_tensor_memory_info = nullptr;
+        OrtAllocator *new_tensor_allocator = nullptr;
+        OrtMemoryInfo *new_device_memory_info = nullptr;
+        OrtAllocator *new_device_allocator = nullptr;
         OrtValue *new_input_value = nullptr;
         OrtValue *new_output_value = nullptr;
+        OrtValue *new_device_input_value = nullptr;
+        OrtValue *new_device_output_value = nullptr;
+        OrtRunOptions *new_run_options = nullptr;
         try {
             if (model_input_dimensions.size() != 4) {
                 throwError("model input metadata is invalid");
@@ -1148,9 +1660,10 @@ struct K7sEngine_Session {
             status(api->CreateSession(
                        env, model_path.c_str(),
                        new_options, &new_session),
-                   "load static DirectML ONNX model");
+                   "load static ONNX model");
 
             releaseTensorCache();
+            releaseTensorAllocator();
             if (session) {
                 api->ReleaseSession(session);
             }
@@ -1172,25 +1685,112 @@ struct K7sEngine_Session {
                 throwError(
                     "model shape could not be inferred statically");
             }
+            OrtAllocator *value_allocator = allocator;
+            if (backend == K7SENGINE_BACKEND_CUDA) {
+                status(api->CreateMemoryInfo(
+                           "CudaPinned",
+                           OrtDeviceAllocator,
+                           device_id,
+                           OrtMemTypeCPUOutput,
+                           &new_tensor_memory_info),
+                       "create CUDA pinned memory info");
+                status(api->CreateAllocator(
+                           session, new_tensor_memory_info,
+                           &new_tensor_allocator),
+                       "get CUDA pinned allocator");
+                value_allocator = new_tensor_allocator;
+                status(api->CreateMemoryInfo(
+                           "Cuda",
+                           OrtArenaAllocator,
+                           device_id,
+                           OrtMemTypeDefault,
+                           &new_device_memory_info),
+                       "create CUDA memory info");
+                status(api->CreateAllocator(
+                           session, new_device_memory_info,
+                           &new_device_allocator),
+                       "get CUDA device allocator");
+            }
             status(api->CreateTensorAsOrtValue(
-                       allocator, input_metadata.dimensions.data(),
+                       value_allocator,
+                       input_metadata.dimensions.data(),
                        input_metadata.dimensions.size(),
                        input_metadata.type, &new_input_value),
                    "create static input tensor");
             status(api->CreateTensorAsOrtValue(
-                       allocator, output_metadata.dimensions.data(),
+                       value_allocator,
+                       output_metadata.dimensions.data(),
                        output_metadata.dimensions.size(),
                        output_metadata.type, &new_output_value),
                    "create static output tensor");
+            if (backend == K7SENGINE_BACKEND_CUDA) {
+                status(api->CreateTensorAsOrtValue(
+                           new_device_allocator,
+                           input_metadata.dimensions.data(),
+                           input_metadata.dimensions.size(),
+                           input_metadata.type,
+                           &new_device_input_value),
+                       "create CUDA input tensor");
+                status(api->CreateTensorAsOrtValue(
+                           new_device_allocator,
+                           output_metadata.dimensions.data(),
+                           output_metadata.dimensions.size(),
+                           output_metadata.type,
+                           &new_device_output_value),
+                       "create CUDA output tensor");
+                status(api->CreateRunOptions(
+                           &new_run_options),
+                       "create CUDA run options");
+                status(api->AddRunConfigEntry(
+                           new_run_options,
+                           kOrtRunOptionsConfigDisableSynchronizeExecutionProviders,
+                           "1"),
+                       "configure asynchronous CUDA run");
+            }
             cached_input_value = new_input_value;
             cached_output_value = new_output_value;
+            cached_device_input_value =
+                new_device_input_value;
+            cached_device_output_value =
+                new_device_output_value;
+            run_options = new_run_options;
             cached_input_dimensions = input_metadata.dimensions;
             cached_output_dimensions = output_metadata.dimensions;
             cached_output_type = output_metadata.type;
+            cached_input_bytes = tensorByteCount(
+                cached_input_dimensions,
+                input_metadata.type);
+            cached_output_bytes = tensorByteCount(
+                cached_output_dimensions,
+                output_metadata.type);
             specialized_input_dimensions =
                 input_metadata.dimensions;
-            dml_initialized = true;
+            tensor_memory_info = new_tensor_memory_info;
+            tensor_allocator = new_tensor_allocator;
+            device_tensor_memory_info =
+                new_device_memory_info;
+            device_tensor_allocator =
+                new_device_allocator;
+            new_tensor_memory_info = nullptr;
+            new_tensor_allocator = nullptr;
+            new_device_memory_info = nullptr;
+            new_device_allocator = nullptr;
+            new_device_input_value = nullptr;
+            new_device_output_value = nullptr;
+            new_run_options = nullptr;
+            provider_initialized = true;
         } catch (...) {
+            if (new_run_options) {
+                api->ReleaseRunOptions(new_run_options);
+            }
+            if (new_device_output_value) {
+                api->ReleaseValue(
+                    new_device_output_value);
+            }
+            if (new_device_input_value) {
+                api->ReleaseValue(
+                    new_device_input_value);
+            }
             if (new_output_value) {
                 api->ReleaseValue(new_output_value);
             }
@@ -1203,35 +1803,52 @@ struct K7sEngine_Session {
             if (new_options) {
                 api->ReleaseSessionOptions(new_options);
             }
+            if (new_tensor_allocator) {
+                api->ReleaseAllocator(new_tensor_allocator);
+            }
+            if (new_tensor_memory_info) {
+                api->ReleaseMemoryInfo(new_tensor_memory_info);
+            }
+            if (new_device_allocator) {
+                api->ReleaseAllocator(
+                    new_device_allocator);
+            }
+            if (new_device_memory_info) {
+                api->ReleaseMemoryInfo(
+                    new_device_memory_info);
+            }
             throw;
         }
     }
 
-    void ensureDmlSession(uint32_t width, uint32_t height) {
-        if (!dml_initialized || tensorShapeChanged(width, height)) {
-            createStaticDmlSession(width, height);
+    void ensureInferenceSession(
+        uint32_t width, uint32_t height) {
+        if (!provider_initialized ||
+            tensorShapeChanged(width, height)) {
+            createStaticInferenceSession(width, height);
         }
     }
 
     void initialize(const K7sEngine_CreateOptions &options) {
         backend = options.backend;
-        if (backend == K7SENGINE_BACKEND_CUDA ||
-            backend == K7SENGINE_BACKEND_TENSORRT) {
+        if (backend == K7SENGINE_BACKEND_TENSORRT) {
             throwError(
-                "CUDA and TensorRT backends are not implemented in this build");
+                "TensorRT backend is not implemented in this build");
         }
-        if (backend != K7SENGINE_BACKEND_DML) {
+        if (backend != K7SENGINE_BACKEND_DML &&
+            backend != K7SENGINE_BACKEND_CUDA) {
             throwError("unknown K7sEngine backend");
         }
 #ifndef _WIN32
-        throwError("the DirectML backend is available only on Windows");
+        throwError("K7sEngine GPU backends are available only on Windows");
 #else
         if (!isWindows11OrNewer()) {
             throwError("K7sEngine requires Windows 11 x64");
         }
-        runtime = loadRuntime(options.runtime_path);
+        runtime = loadRuntime(
+            options.runtime_path, dll_directory_cookies);
         if (!runtime) {
-            throwError("failed to load ONNX Runtime DirectML DLL");
+            throwError("failed to load ONNX Runtime DLL");
         }
 
         const auto get_api_base = reinterpret_cast<
@@ -1246,17 +1863,24 @@ struct K7sEngine_Session {
             throwError("ONNX Runtime API version is incompatible");
         }
 
-        status(api->GetExecutionProviderApi(
-                   "DML", ORT_API_VERSION,
-                   reinterpret_cast<const void **>(&dml_api)),
-               "load ONNX Runtime DirectML provider API");
-        if (!dml_api) {
-            throwError(
-                "ONNX Runtime was found, but it has no DirectML provider");
+        if (backend == K7SENGINE_BACKEND_DML) {
+            status(api->GetExecutionProviderApi(
+                       "DML", ORT_API_VERSION,
+                       reinterpret_cast<const void **>(&dml_api)),
+                   "load ONNX Runtime DirectML provider API");
+            if (!dml_api) {
+                throwError(
+                    "ONNX Runtime was found, but it has no DirectML provider");
+            }
         }
         this->device_id = options.device_id;
         this->thread_count = options.thread_count;
         this->model_path = utf8ToWide(options.model_path);
+#ifdef _WIN32
+        if (backend == K7SENGINE_BACKEND_CUDA) {
+            initializeCudaRuntime();
+        }
+#endif
 
         status(api->CreateEnv(
                    ORT_LOGGING_LEVEL_WARNING, "K7sEngine", &env),
@@ -1273,7 +1897,7 @@ struct K7sEngine_Session {
                 throwError(
                     "both static input width and height must be specified");
             }
-            createStaticDmlSession(
+            createStaticInferenceSession(
                 options.input_width, options.input_height);
         }
 #endif
@@ -1324,6 +1948,17 @@ K7SENGINE_API int K7sEngine_Create(
     if (!options->model_path || !options->model_path[0]) {
         return setError("model path is empty", K7SENGINE_INVALID_ARGUMENT);
     }
+    if (options->device_id < 0) {
+        return setError(
+            "device id must not be negative",
+            K7SENGINE_INVALID_ARGUMENT);
+    }
+    if (options->thread_count < 1 ||
+        options->thread_count > 64) {
+        return setError(
+            "thread count must be between 1 and 64",
+            K7SENGINE_INVALID_ARGUMENT);
+    }
 
     try {
         auto result = std::make_unique<K7sEngine_Session>();
@@ -1333,13 +1968,19 @@ K7SENGINE_API int K7sEngine_Create(
     } catch (const std::bad_alloc &error) {
         return setError(error, K7SENGINE_OUT_OF_MEMORY);
     } catch (const std::exception &error) {
+        const std::string message = error.what();
         const int status =
-            std::string(error.what()).find("not implemented") !=
+            message.find("not implemented") !=
                     std::string::npos ||
-                    std::string(error.what()).find("available only on") !=
-                    std::string::npos
+                    message.find("available only on") !=
+                        std::string::npos
                 ? K7SENGINE_NOT_IMPLEMENTED
-                : K7SENGINE_RUNTIME_ERROR;
+                : message.find("execution provider") !=
+                            std::string::npos ||
+                          message.find("CUDA pinned") !=
+                              std::string::npos
+                    ? K7SENGINE_PROVIDER_ERROR
+                    : K7SENGINE_RUNTIME_ERROR;
         return setError(error, status);
     }
 }
@@ -2486,7 +3127,7 @@ void processLumaFrames(
         if (!using_tensor_cache) {
             session->status(
                 session->api->CreateTensorAsOrtValue(
-                    session->allocator, input_shape,
+                    session->inferenceAllocator(), input_shape,
                     std::size(input_shape), session->input_metadata.type,
                     &input_value),
                 "create luma input tensor");
@@ -2524,14 +3165,8 @@ void processLumaFrames(
                         component_bytes);
         }
 
-        const char *input_names[] = {session->input_name.c_str()};
-        const char *output_names[] = {session->output_name.c_str()};
-        session->status(
-            session->api->Run(
-                session->session, nullptr,
-                input_names, &input_value, 1,
-                output_names, 1, &output_value),
-            "run luma ONNX model");
+        session->runInference(
+            input_value, &output_value);
 
         std::vector<int64_t> output_dimensions;
         ONNXTensorElementDataType output_type =
@@ -2667,7 +3302,7 @@ void processRgbFrames(
         if (!using_tensor_cache) {
             session->status(
                 session->api->CreateTensorAsOrtValue(
-                    session->allocator, input_shape,
+                    session->inferenceAllocator(), input_shape,
                     std::size(input_shape), session->input_metadata.type,
                     &input_value),
                 "create RGB input tensor");
@@ -2711,14 +3346,8 @@ void processRgbFrames(
                         component_bytes);
         }
 
-        const char *input_names[] = {session->input_name.c_str()};
-        const char *output_names[] = {session->output_name.c_str()};
-        session->status(
-            session->api->Run(
-                session->session, nullptr,
-                input_names, &input_value, 1,
-                output_names, 1, &output_value),
-            "run RGB ONNX model");
+        session->runInference(
+            input_value, &output_value);
 
         std::vector<int64_t> output_dimensions;
         ONNXTensorElementDataType output_type =
@@ -2880,7 +3509,7 @@ K7SENGINE_API int K7sEngine_Process(
     }
 
     std::lock_guard<std::mutex> run_lock(session->run_mutex);
-    session->ensureDmlSession(
+    session->ensureInferenceSession(
         frames[0].width, frames[0].height);
 
     if (session->output_channels == 1) {

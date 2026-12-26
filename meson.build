@@ -25,12 +25,15 @@ ort_header = ort_include_dir / 'onnxruntime_c_api.h'
 ort_dll = ort_runtime_dir / 'onnxruntime.dll'
 ort_provider_dll = ort_runtime_dir / 'onnxruntime_providers_shared.dll'
 ort_directml_dll = ort_runtime_dir / 'DirectML.dll'
+ort_cuda_provider_dll = ort_runtime_dir / 'onnxruntime_providers_cuda.dll'
+ort_cuda_runtime_manifest = ort_runtime_dir / 'cuda-runtime.txt'
+ort_license_dir = ort_runtime_dir / 'licenses'
 
 if not fs.is_file(ort_header)
-  error('未找到 ONNX Runtime 头文件；请先运行 scripts/fetch_onnxruntime_dml.ps1')
+  error('未找到 ONNX Runtime 头文件；请先运行 scripts/fetch_onnxruntime_dml.ps1 -EnableCuda')
 endif
 if host_machine.system() != 'windows' or host_machine.cpu_family() != 'x86_64' or not fs.is_file(ort_dll)
-  error('K7sEngine 仅支持 Windows 11 x64 与 ONNX Runtime DirectML')
+  error('K7sEngine 仅支持 Windows 11 x64 与 ONNX Runtime DirectML/CUDA')
 endif
 
 project_includes = include_directories('include')
@@ -93,6 +96,25 @@ if not fs.is_file(zimg_dll)
 endif
 
 runtime_dlls = [ort_dll, ort_provider_dll, ort_directml_dll, zimg_dll]
+if get_option('ort-cuda')
+  if not fs.is_file(ort_cuda_provider_dll)
+    error('未找到 ONNX Runtime CUDA provider；请运行 scripts/fetch_onnxruntime_dml.ps1 -EnableCuda')
+  endif
+  if not fs.is_file(ort_cuda_runtime_manifest)
+    error('未找到 CUDA 13.5 运行时清单；请重新运行 ORT 依赖构建')
+  endif
+  runtime_dlls += ort_cuda_provider_dll
+  foreach runtime_name : fs.read(ort_cuda_runtime_manifest).strip().split('\n')
+    runtime_name = runtime_name.strip()
+    if runtime_name != ''
+      runtime_path = ort_runtime_dir / runtime_name
+      if not fs.is_file(runtime_path)
+        error('未找到 CUDA 运行时 DLL：' + runtime_path)
+      endif
+      runtime_dlls += runtime_path
+    endif
+  endforeach
+endif
 if toolchain_runtime_dir != ''
   toolchain_runtime_names = []
   if cpp.get_id() == 'clang'
@@ -138,5 +160,32 @@ install_headers(
   'include/k7sengine/k7sengine.h',
   subdir: 'k7sengine',
 )
+
+runtime_license_names = [
+  'K7sEngine-LICENSE.txt',
+  'onnxruntime-1.32.0-LICENSE.txt',
+  'DirectML-1.15.4-LICENSE.txt',
+  'THIRD-PARTY-NOTICES.txt',
+]
+if get_option('ort-cuda')
+  runtime_license_names += [
+    'NVIDIA-CUDA-13.5.0-LICENSE.txt',
+    'NVIDIA-CUDA-13.5.0-MATH-LIBRARIES-LICENSE.txt',
+    'cuDNN-9.29.0.40-LICENSE.txt',
+  ]
+endif
+runtime_licenses = []
+foreach runtime_license_name : runtime_license_names
+  runtime_license = ort_license_dir / runtime_license_name
+  if not fs.is_file(runtime_license)
+    error('未找到运行时许可文件：' + runtime_license)
+  endif
+  runtime_licenses += runtime_license
+endforeach
+
 install_data(runtime_dlls, install_dir: get_option('bindir'))
+install_data(
+  runtime_licenses,
+  install_dir: get_option('bindir') / 'licenses',
+)
 

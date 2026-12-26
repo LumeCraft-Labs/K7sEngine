@@ -6,7 +6,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
-$dependencyRoot = Join-Path $root ".deps\onnxruntime-directml-1.24.4"
+$dependencyRoot = Join-Path $root ".deps\onnxruntime-v1.32.0"
 $dependencyHeader =
     Join-Path $dependencyRoot "build\native\include\onnxruntime_c_api.h"
 $buildRoot = Join-Path $root "build"
@@ -32,22 +32,41 @@ if (-not $meson) {
     throw "未找到 Meson；请安装 Meson 1.3 或更高版本"
 }
 
-$toolchainDirectory = "C:\msys64\clang64\bin"
-$clang = Join-Path $toolchainDirectory "clang.exe"
-$clangxx = Join-Path $toolchainDirectory "clang++.exe"
-$ninja = Join-Path $toolchainDirectory "ninja.exe"
-if (-not ((Test-Path $clang) -and
-          (Test-Path $clangxx) -and
-          (Test-Path $ninja))) {
-    $clang = (Get-Command clang -ErrorAction SilentlyContinue).Source
-    $clangxx = (Get-Command clang++ -ErrorAction SilentlyContinue).Source
-    $ninja = (Get-Command ninja -ErrorAction SilentlyContinue).Source
-    $toolchainDirectory = Split-Path $clang -Parent
+$compiler = $null
+$compilerxx = $null
+$ninja = $null
+$toolchainDirectory = $null
+foreach ($candidate in @(
+    [pscustomobject]@{
+        Directory = "C:\msys64\clang64\bin"
+        C = "clang.exe"
+        Cxx = "clang++.exe"
+    },
+    [pscustomobject]@{
+        Directory = "C:\msys64\ucrt64\bin"
+        C = "gcc.exe"
+        Cxx = "g++.exe"
+    }
+)) {
+    $candidateCompiler =
+        Join-Path $candidate.Directory $candidate.C
+    $candidateCompilerxx =
+        Join-Path $candidate.Directory $candidate.Cxx
+    $candidateNinja =
+        Join-Path $candidate.Directory "ninja.exe"
+    if ((Test-Path $candidateCompiler) -and
+        (Test-Path $candidateCompilerxx) -and
+        (Test-Path $candidateNinja))
+    {
+        $compiler = $candidateCompiler
+        $compilerxx = $candidateCompilerxx
+        $ninja = $candidateNinja
+        $toolchainDirectory = $candidate.Directory
+        break
+    }
 }
-if (-not ((Test-Path $clang) -and
-          (Test-Path $clangxx) -and
-          (Test-Path $ninja))) {
-    throw "未找到支持 C23/C++23 的 Clang 与 Ninja"
+if (-not $compiler) {
+    throw "未找到支持 C23/C++23 的 Clang 或 GCC toolchain"
 }
 
 $mesonCoreData = Join-Path $buildRoot "meson-private\coredata.dat"
@@ -55,8 +74,8 @@ if ((Test-Path $buildRoot) -and -not (Test-Path $mesonCoreData)) {
     Remove-Item $buildRoot -Recurse -Force
 }
 
-$env:CC = $clang
-$env:CXX = $clangxx
+$env:CC = $compiler
+$env:CXX = $compilerxx
 $env:PATH = "$toolchainDirectory;$env:PATH"
 
 $setupArguments = @(

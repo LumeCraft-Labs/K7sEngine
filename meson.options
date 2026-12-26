@@ -2,7 +2,7 @@ option(
   'ort-root',
   type: 'string',
   value: '',
-  description: '已解压的 Microsoft.ML.OnnxRuntime.DirectML 包根目录',
+  description: 'v1.32.0 ONNX Runtime DirectML 源码构建产物根目录',
 )
 option(
   'toolchain-runtime-dir',

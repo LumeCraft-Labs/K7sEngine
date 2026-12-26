@@ -5,12 +5,14 @@ K7sEngine 是独立的原生 ONNX 视频超分辨率推理引擎，提供 C ABI 
 
 当前版本实现 ONNX Runtime DirectML 后端。CUDA、TensorRT 和补帧属于预留接口，
 调用时会明确返回 `K7SENGINE_NOT_IMPLEMENTED`。
+DirectML 后端固定使用本地源码编译的 ONNX Runtime **v1.32.0**，commit 为
+`fab30a46491a40f5e4c968b80e8a59acbbb91b53`，不再通过旧版 NuGet Runtime。
 
 ## 支持范围
 
 - Windows 11 x64（build 22000 或更高版本）；
 - DirectML GPU；
-- ONNX Runtime DirectML；
+- ONNX Runtime DirectML v1.32.0（本地源码构建）；
 - zimg；
 - C23/C++23。
 
@@ -18,9 +20,11 @@ K7sEngine 是独立的原生 ONNX 视频超分辨率推理引擎，提供 C ABI 
 
 ## Windows 11 构建
 
-构建系统为 Meson 1.3 或更高版本，Windows 构建使用 Clang/Clang++。工程固定使用
-C23 编译 C 文件，使用 C++23 编译 C++ 文件；`build.ps1` 会同时打包所需的
-Clang64 运行时 DLL。
+构建系统为 Meson 1.3 或更高版本。`build.ps1` 优先使用 Clang64
+Clang/Clang++，不存在时使用 UCRT64 GCC/G++；工程固定使用 C23 编译 C 文件，
+使用 C++23 编译 C++ 文件，并根据实际编译器打包对应运行时 DLL。
+ONNX Runtime 的依赖源码构建需要 Visual Studio 2022 x64、Windows 11 SDK、
+Git、uv 和可用的本机代理。
 
 ```powershell
 Set-ExecutionPolicy -Scope Process Bypass
@@ -28,9 +32,15 @@ Set-ExecutionPolicy -Scope Process Bypass
 .\scripts\build.ps1
 ```
 
+`fetch_onnxruntime_dml.ps1` 会固定检出 ONNX Runtime v1.32.0，下载 DirectML
+1.15.4、CppWinRT 和 protobuf 官方 NuGet 依赖，使用 Visual Studio 2022
+Release/x64 配置编译共享 DLL，并将头文件和运行时阶段到
+`.deps/onnxruntime-v1.32.0`。只重新编译时可通过 `-Parallel` 调整并行度；
+版本号不接受覆盖。
+
 `build.ps1` 会调用 Meson 完成 configure、compile、test 和 install。
 构建环境需要通过 pkg-config 提供 zimg。构建会把 ONNX Runtime DirectML、
-zimg DLL 复制到引擎旁边。默认安装目录为
+ONNX Runtime provider、DirectML 和 zimg DLL 复制到引擎旁边。默认安装目录为
 `build/install/`，其中包含 `K7sEngine.dll`、CLI、导入库和公开头文件。
 
 ## 命令行
@@ -72,8 +82,8 @@ k7se upscale input.rgba64 output.yuva444p16 --model model.onnx `
 ```
 
 `vf=k7e` 的 `quality=efficient` 忽略输入位深和 alpha。三通道 RGB 模型未
-显式指定输出格式时固定输出 8-bit `RGB24`；单帧模型输入使用 `RGB24`，
-多帧模型输入使用 `GBRP8`，以便直接复用滑窗中的 planar frame；单通道模型固定使用
+显式指定输出格式时，内部输入/输出固定为 8-bit `GBRP8`；这使 zimg 的
+pixel-depth/range/subsampling graph 可直接写入 planar buffer；单通道模型固定使用
 8-bit YUV 输入，但保留源的 420/422/444 采样；默认输出仍为 `YUV444P`。
 RGB 源交给单通道模型时先转换为 YUV444。CLI/raw 库调用者仍直接提供 `K7sEngine_Frame`
 的原始格式，只有输出格式可由 `quality=efficient` 自动选择。
@@ -83,7 +93,7 @@ RGB 源交给单通道模型时先转换为 YUV444。CLI/raw 库调用者仍直�
 同理选择 `rgb48`/`rgba64`；`vf=k7e` 则优先使用 `gbrp16`/`rgba64`，让后续
 zimg 直接进行颜色/位深转换。显式指定 10/16-bit 输出格式时，`auto` 和
 `standard` 会启用高位深输入；`efficient` 只改变输出格式，输入仍保持 8-bit
-RGB24/YUV444P8。mpv 默认 `efficient`。原始 planar 文件按 Y、U、V、A
+GBRP8/YUV native sampling。mpv 默认 `efficient`。原始 planar 文件按 Y、U、V、A
 顺序保存，10/16-bit 样本使用小端 uint16_t；10-bit 有效值位于低 10 位。
 
 ### FP32 模型转 FP16
@@ -131,6 +141,9 @@ FP16；`Resize`、`Upsample`、`ReduceMean`、`GridSample` 及自定义算子等
 往返；只有 RGB 模型才构造三通道 RGB 张量。高位深路径直接把 10/16-bit 样本
 归一化为模型 float，不经过 8-bit 中间量化。旧 luma `inside` 链路使用 zimg
 在引擎内部从原始 U/V 平面拉伸色度；YUV420/422 输入不再强制转换为 YUV444。
+K7sEngine 的所有像素格式、位深、range、YUV↔RGB、subsampling、alpha 和
+模型 FP16/FP32 plane 转换均只通过 zimg；engine 侧只进行 packed/planar
+数据布局适配和 tensor window 管理。
 `K7sEngine_Frame.chroma_location` 必须传入对应的色度采样位置。时域模型的
 `frame_id` 必须对不可变源帧保持稳定且唯一；桥接会自动填充。外部调用者可将
 `frame_id` 保持为 0 关闭滑窗 tensor 复用，mpv 只对真实源帧使用非零 ID。
@@ -165,22 +178,20 @@ DirectML session；这样不会先创建并丢弃一个动态 DML session。两�
 输出的帧不会继续占用 GPU stream，队列只保留一个额外的有序等待槽。
 mpv 输入不需要预先限制为上述格式，而是通过
 与 `vf=format` 相同的 `mp_autoconvert` 转换链接受其支持的软/硬件格式。三通道
-模型只在源帧带 alpha 时接收 RGBA32/64；无 alpha 时 8-bit 单帧源接收 RGB24，
-多帧时域模型接收 GBRP8，
+模型只在源帧带 alpha 时接收 RGBA32/64；无 alpha 时 8-bit RGB 模型统一接收 GBRP8，
 10/16-bit 源接收 GBRP10/16；单通道模型在源帧
 带 alpha 时接收 YUVA444P8/16，否则保留 YUV420/422/444 的原始采样，避免亮度
 超分产生额外 4:4:4 转换和无意义 alpha 平面。只有 RGB 源才先转换为 YUV444。
-RGB 模型对 8-bit 单帧源使用最快的 packed `RGB24`，对多帧源使用连续平面
-`GBRP8`，对 10/16-bit 源使用连续平面 `GBRP10/16`；10-bit H.265 不会升到
+RGB 模型对 8-bit 源使用连续平面 `GBRP8`，对 10/16-bit 源使用连续平面
+`GBRP10/16`；10-bit H.265 不会升到
 16-bit 或降到 8-bit。滤镜输出可指定 `rgb24`、`rgb48`、`gbrp8`、`gbrp10`、`gbrp16`、
 `rgba`、`yuv420p8`、`yuv422p8`、
 `yuv444p8`、`yuva444p8`、`yuv420p10`、`yuv422p10`、`yuv444p10`、
 `rgba64`、`yuv420p16`、`yuv422p16`、`yuv444p16` 或 `yuva444p16`；设置
 `quality=high` 后，输入与默认输出均提升到 16-bit；`quality=efficient`
-则把单帧 RGB 模型固定到最快的 8-bit packed 路径，多帧 RGB 模型输出仍为
-RGB24，但输入使用 GBRP8；luma 模型固定到 8-bit
+则把 RGB 模型固定到 8-bit planar `GBRP8` 路径，luma 模型固定到 8-bit
 YUV444P 路径。
-K7sEngine 将使用 `libzimg-2.dll` 进行引擎内部 luma chroma 双线性缩放；
+K7sEngine 将 `libzimg-2.dll` 作为硬依赖用于全部像素转换；
 安装包必须将该 DLL 与 `K7sEngine.dll` 放在同一目录。
 
 ## 项目文本格式

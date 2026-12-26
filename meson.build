@@ -15,7 +15,7 @@ fs = import('fs')
 
 ort_root = get_option('ort-root')
 if ort_root == ''
-  ort_root = meson.project_source_root() / '.deps' / 'onnxruntime-directml-1.24.4'
+  ort_root = meson.project_source_root() / '.deps' / 'onnxruntime-v1.32.0'
 endif
 toolchain_runtime_dir = get_option('toolchain-runtime-dir')
 
@@ -24,6 +24,7 @@ ort_runtime_dir = ort_root / 'runtimes' / 'win-x64' / 'native'
 ort_header = ort_include_dir / 'onnxruntime_c_api.h'
 ort_dll = ort_runtime_dir / 'onnxruntime.dll'
 ort_provider_dll = ort_runtime_dir / 'onnxruntime_providers_shared.dll'
+ort_directml_dll = ort_runtime_dir / 'DirectML.dll'
 
 if not fs.is_file(ort_header)
   error('未找到 ONNX Runtime 头文件；请先运行 scripts/fetch_onnxruntime_dml.ps1')
@@ -38,7 +39,7 @@ ort_dependency = declare_dependency(
 )
 cpp = meson.get_compiler('cpp')
 c = meson.get_compiler('c')
-zimg_dependency = dependency('zimg')
+zimg_dependency = dependency('zimg', required: true)
 
 project_cpp_args = []
 project_c_args = []
@@ -91,18 +92,32 @@ if not fs.is_file(zimg_dll)
   error('未找到 zimg 运行时 DLL：' + zimg_dll)
 endif
 
-runtime_dlls = [ort_dll, ort_provider_dll, zimg_dll]
+runtime_dlls = [ort_dll, ort_provider_dll, ort_directml_dll, zimg_dll]
 if toolchain_runtime_dir != ''
-  foreach runtime_name : [
+  toolchain_runtime_names = []
+  if cpp.get_id() == 'clang'
+    toolchain_runtime_names += [
       'libc++.dll',
       'libunwind.dll',
       'libwinpthread-1.dll',
-      'libjpeg-8.dll',
-      'libpng16-16.dll',
-      'libwebp-7.dll',
-      'libsharpyuv-0.dll',
-      'zlib1.dll',
     ]
+  elif cpp.get_id() == 'gcc'
+    toolchain_runtime_names += [
+      'libgcc_s_seh-1.dll',
+      'libstdc++-6.dll',
+      'libwinpthread-1.dll',
+    ]
+  else
+    error('不支持的 C++ 编译器运行时：' + cpp.get_id())
+  endif
+  toolchain_runtime_names += [
+    'libjpeg-8.dll',
+    'libpng16-16.dll',
+    'libwebp-7.dll',
+    'libsharpyuv-0.dll',
+    'zlib1.dll',
+  ]
+  foreach runtime_name : toolchain_runtime_names
     runtime_path = toolchain_runtime_dir / runtime_name
     if not fs.is_file(runtime_path)
       error('未找到 Clang64 运行时：' + runtime_path)

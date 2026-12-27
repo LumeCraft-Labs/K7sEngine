@@ -26,14 +26,19 @@ ort_dll = ort_runtime_dir / 'onnxruntime.dll'
 ort_provider_dll = ort_runtime_dir / 'onnxruntime_providers_shared.dll'
 ort_directml_dll = ort_runtime_dir / 'DirectML.dll'
 ort_cuda_provider_dll = ort_runtime_dir / 'onnxruntime_providers_cuda.dll'
+ort_tensorrt_provider_dll = ort_runtime_dir / 'onnxruntime_providers_tensorrt.dll'
 ort_cuda_runtime_manifest = ort_runtime_dir / 'cuda-runtime.txt'
+ort_tensorrt_runtime_manifest = ort_runtime_dir / 'tensorrt-runtime.txt'
 ort_license_dir = ort_runtime_dir / 'licenses'
 
 if not fs.is_file(ort_header)
   error('未找到 ONNX Runtime 头文件；请先运行 scripts/fetch_onnxruntime_dml.ps1 -EnableCuda')
 endif
 if host_machine.system() != 'windows' or host_machine.cpu_family() != 'x86_64' or not fs.is_file(ort_dll)
-  error('K7sEngine 仅支持 Windows 11 x64 与 ONNX Runtime DirectML/CUDA')
+  error('K7sEngine 仅支持 Windows 11 x64 与 ONNX Runtime DirectML/CUDA/TensorRT')
+endif
+if get_option('ort-trt') and not get_option('ort-cuda')
+  error('TensorRT 后端依赖 CUDA provider fallback；请同时启用 ort-cuda')
 endif
 
 project_includes = include_directories('include')
@@ -115,6 +120,25 @@ if get_option('ort-cuda')
     endif
   endforeach
 endif
+if get_option('ort-trt')
+  if not fs.is_file(ort_tensorrt_provider_dll)
+    error('未找到 ONNX Runtime TensorRT provider；请运行 scripts/fetch_onnxruntime_dml.ps1 -EnableTensorRt')
+  endif
+  if not fs.is_file(ort_tensorrt_runtime_manifest)
+    error('未找到 TensorRT 11.5 运行时清单；请重新运行 ORT 依赖构建')
+  endif
+  runtime_dlls += ort_tensorrt_provider_dll
+  foreach runtime_name : fs.read(ort_tensorrt_runtime_manifest).strip().split('\n')
+    runtime_name = runtime_name.strip()
+    if runtime_name != ''
+      runtime_path = ort_runtime_dir / runtime_name
+      if not fs.is_file(runtime_path)
+        error('未找到 TensorRT 运行时 DLL：' + runtime_path)
+      endif
+      runtime_dlls += runtime_path
+    endif
+  endforeach
+endif
 if toolchain_runtime_dir != ''
   toolchain_runtime_names = []
   if cpp.get_id() == 'clang'
@@ -172,6 +196,11 @@ if get_option('ort-cuda')
     'NVIDIA-CUDA-13.5.0-LICENSE.txt',
     'NVIDIA-CUDA-13.5.0-MATH-LIBRARIES-LICENSE.txt',
     'cuDNN-9.29.0.40-LICENSE.txt',
+  ]
+endif
+if get_option('ort-trt')
+  runtime_license_names += [
+    'NVIDIA-TensorRT-11.5.0.63-LICENSE.txt',
   ]
 endif
 runtime_licenses = []

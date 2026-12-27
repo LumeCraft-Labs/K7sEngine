@@ -3,17 +3,17 @@
 K7sEngine 是独立的原生 ONNX 视频超分辨率推理引擎，提供 C ABI 和
 `k7se` 命令行工具。
 
-当前版本实现 ONNX Runtime DirectML 和 CUDA 后端；TensorRT 和补帧仍为预留接口，
-调用时会明确返回 `K7SENGINE_NOT_IMPLEMENTED`。
-两个 GPU 后端固定使用本地源码编译的同一份 ONNX Runtime **v1.32.0**，commit 为
+当前版本实现 ONNX Runtime DirectML、CUDA 和 TensorRT 后端；补帧仍为预留接口。
+三个 GPU 后端固定使用本地源码编译的同一份 ONNX Runtime **v1.32.0**，commit 为
 `fab30a46491a40f5e4c968b80e8a59acbbb91b53`，不再通过旧版 NuGet Runtime。
 
 ## 支持范围
 
 - Windows 11 x64（build 22000 或更高版本）；
-- DirectML GPU，或支持 CUDA 13.5 的 NVIDIA GPU；
-- ONNX Runtime DirectML/CUDA v1.32.0（本地源码构建）；
+- DirectML GPU，或支持 CUDA 13.5/TensorRT 11.5 的 NVIDIA GPU；
+- ONNX Runtime DirectML/CUDA/TensorRT v1.32.0（本地源码构建）；
 - CUDA 13.5.0 与 cuDNN 9.29.0.40 运行时随安装包分发；
+- TensorRT 11.5.0.63 运行时随安装包分发；
 - zimg；
 - C23/C++23。
 
@@ -26,47 +26,64 @@ Clang/Clang++，不存在时使用 UCRT64 GCC/G++；工程固定使用 C23 编�
 使用 C++23 编译 C++ 文件，并根据实际编译器打包对应运行时 DLL。
 ONNX Runtime 的依赖源码构建需要 Visual Studio 2022 x64、Windows 11 SDK、
 Git、uv 和可用的本机代理。CUDA 13.5 不是从本机工具链读取，而是从 NVIDIA
-官方 redistributable 固定下载；cuDNN 9.29.0.40 同样下载并固定。最终用户
-不需要安装 CUDA Toolkit 或 cuDNN。
+官方 redistributable 固定下载；cuDNN 9.29.0.40 与 TensorRT 11.5.0.63
+运行时同样下载并固定。最终用户不需要安装 CUDA Toolkit、cuDNN 或 TensorRT
+Toolkit。
 
 ```powershell
 Set-ExecutionPolicy -Scope Process Bypass
-.\scripts\fetch_onnxruntime_dml.ps1 -EnableCuda
+.\scripts\fetch_onnxruntime_dml.ps1 -EnableCuda -EnableTensorRt
 .\scripts\build.ps1
 ```
 
 `fetch_onnxruntime_dml.ps1` 会固定检出 ONNX Runtime v1.32.0，下载 DirectML
 1.15.4、CppWinRT 和 protobuf 官方 NuGet 依赖。指定 `-EnableCuda` 时，还会
-固定下载 CUDA 13.5.0 redistributable 与 cuDNN 9.29.0.40，使用 Visual Studio
-2022 x64 MSVC/Ninja Release 配置同时编译 DML/CUDA provider，并将头文件和运行时阶段到
-`.deps/onnxruntime-v1.32.0`。只重新编译时可通过 `-Parallel` 调整并行度；
-版本号不接受覆盖。
+固定下载 CUDA 13.5.0 redistributable 与 cuDNN 9.29.0.40。指定
+`-EnableTensorRt` 时会额外固定 NVIDIA `tensorrt_cu13_libs==11.5.0.63`
+运行时与 TensorRT `v11.5` 源码 commit
+`7fe18f085276e1e1dd1f872c5b6568143b31b57d`；源码头文件和已验证版本的 DLL
+用于生成 CMake 所需的 MSVC import library。构建通过 Visual Studio 2022 x64
+MSVC/Ninja Release 同时编译 DML/CUDA/TensorRT provider，并将头文件和运行时
+阶段到 `.deps/onnxruntime-v1.32.0`。默认并行度为当前逻辑 CPU 数的一半，
+可通过 `-Parallel` 覆盖；版本号不接受覆盖。
 
 `build.ps1` 会调用 Meson 完成 configure、compile、test 和 install。
-构建环境需要通过 pkg-config 提供 zimg。构建会把 ONNX Runtime DirectML、
-ONNX Runtime shared/CUDA provider、DirectML、CUDA 13.5、cuDNN 9.29 和 zimg
-DLL 全部复制到引擎旁边。默认安装目录为 `build/install/`，其中包含
+构建环境需要通过 pkg-config 提供 zimg。构建会把 ONNX Runtime DirectML、ONNX Runtime shared/CUDA/TensorRT provider、
+DirectML、CUDA 13.5、cuDNN 9.29、TensorRT 11.5 和 zimg DLL 全部复制到引擎
+旁边。默认安装目录为 `build/install/`，其中包含
 `K7sEngine.dll`、CLI、导入库和公开头文件。只需要 DirectML 的纯 DML 构建
 可使用 `build.ps1 -DmlOnly`。
 
 CUDA 分发只包含当前超分算子路径实际需要的 runtime DLL：cudart、cuBLAS、
 cuBLASLt，以及 Conv/graph/heuristic/op 引擎对应的 cuDNN DLL；不会携带未使用的
 cuFFT、cuRAND、cuSOLVER、cuSPARSE、NVRTC/NVVM/JIT 工具链。
+TensorRT 分发保留 PTX 和所有 GeForce RTX 所需的 builder resource：
+SM75（RTX 20）、SM86（RTX 30）、SM89（RTX 40）与 SM120（RTX 50）；不能只按
+当前测试机的架构裁剪。SM80、SM90、SM100 属于数据中心 GPU，不打包到 GeForce
+通用分发。TensorRT 冷构建只加载匹配 GPU 的 resource，但 PTX resource 不能
+替代对应 SM DLL。
 
 安装目录的 `bin/licenses/` 会包含 K7sEngine MIT、ONNX Runtime MIT、
-DirectML 1.15.4、CUDA 13.5、cuDNN 9.29 和第三方声明。CUDA 许可只在
-`ort-cuda=true` 构建中打包。
+DirectML 1.15.4、CUDA 13.5、cuDNN 9.29、TensorRT 11.5 和第三方声明。
+CUDA/TensorRT 许可只在相应 Meson option 开启时打包。
 
 `onnxruntime.dll` 的加载顺序是：调用者通过 `runtime_path`/`--runtime`
 显式指定，其次为 `K7sEngine.dll` 同目录，最后为 `PATH`。显式运行时目录、
-引擎目录和 `PATH` 目录也依此顺序作为 CUDA/cuDNN 动态依赖搜索目录。
+引擎目录和 `PATH` 目录也依此顺序作为 CUDA/cuDNN/TensorRT 动态依赖搜索目录。
 
 ## 命令行
 
 ```powershell
 k7se inspect --model model.onnx
+k7se prepare --model model.onnx --backend trt --width 1920 --height 1080
 k7se upscale input.ppm output.ppm --model model.onnx --backend cuda
+k7se upscale input.ppm output.ppm --model model.onnx --backend trt
 ```
+
+`prepare` 只支持 TensorRT。它会创建一次固定尺寸 session、生成或验证
+engine/timing cache，然后立即退出，不读取或写入任何图像。动态尺寸模型必须
+同时提供 `--width` 与 `--height`；静态尺寸模型可省略，两者都按模型元数据推断。
+可一并指定 `--device`、`--threads` 和 `--runtime`。建议在首次播放视频前运行。
 
 命令行根据扩展名直接读取 `.jpg`、`.jpeg`、`.png`、`.webp` 和二进制 P6 PPM。
 JPEG、PNG、WebP 输出由输出路径扩展名自动编码，无需额外转换命令：
@@ -155,7 +172,10 @@ FP16；`Resize`、`Upsample`、`ReduceMean`、`GridSample` 及自定义算子等
 后端性能取决于模型图。DirectML 能把包含逐通道 `PRelu`、Resize 和像素重排
 的静态超分图整图融合；CUDA EP 对不支持激活融合的节点仍按独立 kernel
 执行。对这类大量高分辨率中间张量模型，DML 可能快于 CUDA；CUDA 的优势
-更常出现在 cuDNN 能融合或有现成优化 kernel 的图结构中。
+更常出现在 cuDNN 能融合或有现成优化 kernel 的图结构中。TensorRT 使用
+ORT TensorRT EP 对输入 ONNX 分图、构建和缓存 engine；不支持的节点回落到
+同一 stream 的 CUDA EP。TRT 11 使用 strong typing，K7sEngine 不额外强制
+FP16/TF32 精度。
 
 输入可以是任意上述格式，输出通过 `K7sEngine_OutputOptions.pixel_format`
 显式选择。模型没有 alpha 输出，因此 alpha 从时域窗口中心帧双线性重采样；
@@ -179,7 +199,7 @@ K7sEngine 的所有像素格式、位深、range、YUV↔RGB、subsampling、alp
 
 `K7sEngine_CreateOptions.input_width/input_height` 应在已知输入尺寸时同时
 设置。引擎会先通过仅 CPU 的元数据 session 读取动态符号，再创建固定尺寸的
-DirectML/CUDA session；这样不会先创建并丢弃一个动态 GPU session。两个字段都为
+DirectML/CUDA/TensorRT session；这样不会先创建并丢弃一个动态 GPU session。两个字段都为
 零时，创建仍可用于读取模型元数据，首个 `K7sEngine_Process` 会在推理前完成
 固定尺寸初始化。初始化只创建并缓存静态 input/output tensor，不再用零输入
 额外执行一轮或两轮预热；首个真实帧直接驱动 provider graph。CUDA 后端为每个
@@ -187,6 +207,16 @@ session 缓存 pinned host staging tensor、device input/output tensor 和独立
 stream；H2D、ORT 计算与 D2H 在同一 stream 上异步提交，仅在该 stream 完成后
 读取输出。run-level provider 同步关闭，模型常量与中间 tensor 由 CUDA
 provider 在 GPU arena 管理。
+
+TensorRT 后端沿用同一份 pinned host staging tensor、device input/output tensor
+和独立 CUDA stream。每个模型/设备/输入尺寸的 engine 与 timing cache 位于
+`%LOCALAPPDATA%\K7sEngine\TensorRT\11.5.0.63`；首次使用该组合时由 ORT TensorRT
+EP 构建，后续 session 优先复用缓存。并发 stream 的 engine 构建按 ORT
+`trt_force_sequential_engine_build` 顺序执行，避免同时编译造成额外显存峰值。
+切换模型、输入尺寸、TensorRT 版本或 GPU 时会触发独立缓存；冷启动构建时间
+取决于模型，不能代表已缓存后的实时推理速度。
+TensorRT 后端不是原版 vs-mlrt `vstrt` 的独立 `trtexec` engine 载入器；模型输入
+仍是 ONNX，构建、分图、fallback 和 cache 均由 ORT v1.32 TensorRT EP 管理。
 
 模型约定：
 
@@ -200,10 +230,19 @@ provider 在 GPU arena 管理。
 帧，调用方需要负责首尾边界补齐。
 
 配套的 `mpv-pk` 已实现 `vf=k7e`。默认使用 `quality=efficient`、两个并发推理流并保持帧顺序，
-可通过 `streams` 调整。`backend=dml` 与 `backend=cuda` 共享同一个 ABI 和像素
+可通过 `streams` 调整。`backend=dml`、`backend=cuda` 与 `backend=trt` 共享
+同一个 ABI 和像素
 转换链路，`device` 选择 DirectML/CUDA 设备索引；`threads` 只控制 ONNX Runtime
 的 intra/inter-op
-线程数。mpv 读取首帧尺寸后才创建固定尺寸 GPU session；已完成但等待顺序
+线程数。`skip-res` 可设置源视频面积阈值，例如 `skip-res=2048x1200`、
+`skip-res=2048*1200` 或 `skip-res=2457600`。首帧面积严格大于阈值时直接
+透传；该模式不加载 K7sEngine、不创建 session/thread pool/converter，等于
+阈值时仍执行推理。
+Dolby Vision Profile 5 仍按旧路径执行 ONNX 超分。`vf=k7e` 每次播放首次检测到
+DOVI 时发出一次警告：3-channel RGB 模型继续使用通用 DOVI→RGB 转换，但该
+路径尚未完整支持 DOVI reshaping。图像属性仍按现有机制复制，HDR10/HDR10+
+的 `scene_max/scene_avg/ootf` 与 FFmpeg side data 也会保留。
+mpv 读取首帧尺寸后才创建固定尺寸 GPU session；已完成但等待顺序
 输出的帧不会继续占用 GPU stream，队列只保留一个额外的有序等待槽。
 mpv 输入不需要预先限制为上述格式，而是通过
 与 `vf=format` 相同的 `mp_autoconvert` 转换链接受其支持的软/硬件格式。三通道
@@ -222,6 +261,14 @@ RGB 模型对 8-bit 源使用连续平面 `GBRP8`，对 10/16-bit 源使用连�
 YUV444P 路径。
 K7sEngine 将 `libzimg-2.dll` 作为硬依赖用于全部像素转换；
 安装包必须将该 DLL 与 `K7sEngine.dll` 放在同一目录。
+
+使用 `backend=trt` 时，mpv 首帧初始化需要构建或反序列化 engine。
+`vf=k7e` 会在等待超过 500 ms 后显示一个 DPI 缩放的独立置顶 Win32
+进度窗口，展示当前 session、已等待时间和最新 TensorRT/ORT 日志。该窗口
+不依赖 mpv OSD 或已经提交的首帧，所以即使视频链被构建过程阻塞仍能更新；
+TensorRT 未提供可靠百分比，因此显示的是不确定进度而非虚假的完成百分比。
+完整日志追加写入对应 cache 目录的 `k7se-trt.log`；构建失败时错误消息会
+包含该日志路径。
 
 ## 项目文本格式
 

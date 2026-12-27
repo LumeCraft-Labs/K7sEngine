@@ -16,6 +16,12 @@ $dependencyCudaProvider =
 $dependencyCudaManifest =
     Join-Path $dependencyRoot `
         "runtimes\win-x64\native\cuda-runtime.txt"
+$dependencyTensorRtProvider =
+    Join-Path $dependencyRoot `
+        "runtimes\win-x64\native\onnxruntime_providers_tensorrt.dll"
+$dependencyTensorRtManifest =
+    Join-Path $dependencyRoot `
+        "runtimes\win-x64\native\tensorrt-runtime.txt"
 $buildRoot = Join-Path $root "build"
 $installRoot = Join-Path $buildRoot "install"
 
@@ -23,10 +29,13 @@ if ($FetchDependencies -or
     -not (Test-Path $dependencyHeader) -or
     (-not $DmlOnly -and
      (-not (Test-Path $dependencyCudaProvider) -or
-      -not (Test-Path $dependencyCudaManifest)))) {
+      -not (Test-Path $dependencyCudaManifest) -or
+      -not (Test-Path $dependencyTensorRtProvider) -or
+      -not (Test-Path $dependencyTensorRtManifest)))) {
     $fetchArguments = @()
     if (-not $DmlOnly) {
         $fetchArguments += "-EnableCuda"
+        $fetchArguments += "-EnableTensorRt"
     }
     & (Join-Path $PSScriptRoot "fetch_onnxruntime_dml.ps1") `
         @fetchArguments
@@ -86,6 +95,7 @@ if (-not $compiler) {
 }
 
 $mesonCoreData = Join-Path $buildRoot "meson-private\coredata.dat"
+$mesonOptions = Join-Path $root "meson.options"
 if ((Test-Path $buildRoot) -and -not (Test-Path $mesonCoreData)) {
     Remove-Item $buildRoot -Recurse -Force
 }
@@ -94,6 +104,7 @@ $env:CC = $compiler
 $env:CXX = $compilerxx
 $env:PATH = "$toolchainDirectory;$env:PATH"
 $ortCudaEnabled = if ($DmlOnly) { "false" } else { "true" }
+$ortTensorRtEnabled = $ortCudaEnabled
 
 $setupArguments = @(
     "setup",
@@ -104,10 +115,18 @@ $setupArguments = @(
     "--prefix=$installRoot",
     "-Dort-root=$dependencyRoot",
     "-Dort-cuda=$ortCudaEnabled",
+    "-Dort-trt=$ortTensorRtEnabled",
     "-Dtoolchain-runtime-dir=$toolchainDirectory"
 )
 if (Test-Path $mesonCoreData) {
-    $setupArguments += "--reconfigure"
+    $optionsChanged =
+        (Get-Item $mesonOptions).LastWriteTimeUtc -gt `
+        (Get-Item $mesonCoreData).LastWriteTimeUtc
+    $setupArguments += if ($optionsChanged) {
+        "--wipe"
+    } else {
+        "--reconfigure"
+    }
 }
 
 & $meson @setupArguments
@@ -126,12 +145,18 @@ if ($LASTEXITCODE -ne 0) {
 $installBin = Join-Path $installRoot "bin"
 New-Item -ItemType Directory -Force $installBin | Out-Null
 $currentCudaRuntimeNames = @()
+$currentTensorRtRuntimeNames = @()
 if (-not $DmlOnly) {
     $currentCudaRuntimeNames = @(
         Get-Content $dependencyCudaManifest
     )
     $currentCudaRuntimeNames +=
         "onnxruntime_providers_cuda.dll"
+    $currentTensorRtRuntimeNames = @(
+        Get-Content $dependencyTensorRtManifest
+    )
+    $currentTensorRtRuntimeNames +=
+        "onnxruntime_providers_tensorrt.dll"
 }
 $knownCudaRuntimeNames = @(
     "onnxruntime_providers_cuda.dll",
@@ -162,6 +187,42 @@ foreach ($name in $knownCudaRuntimeNames) {
     if ($currentCudaRuntimeNames -notcontains $name) {
         Remove-Item -LiteralPath `
             (Join-Path $installBin $name) `
+            -Force -ErrorAction SilentlyContinue
+    }
+}
+$knownTensorRtRuntimeNames = @(
+    # Include obsolete data-center resource names here so an older staged
+    # package is cleaned when rebuilding the GeForce-only distribution.
+    "onnxruntime_providers_tensorrt.dll",
+    "nvinfer_11.dll",
+    "nvinfer_plugin_11.dll",
+    "nvonnxparser_11.dll",
+    "nvinfer_builder_resource_ptx_11.dll",
+    "nvinfer_builder_resource_sm75_11.dll",
+    "nvinfer_builder_resource_sm80_11.dll",
+    "nvinfer_builder_resource_sm86_11.dll",
+    "nvinfer_builder_resource_sm89_11.dll",
+    "nvinfer_builder_resource_sm90_11.dll",
+    "nvinfer_builder_resource_sm100_11.dll",
+    "nvinfer_builder_resource_sm120_11.dll"
+)
+foreach ($name in $knownTensorRtRuntimeNames) {
+    if ($currentTensorRtRuntimeNames -notcontains $name) {
+        Remove-Item -LiteralPath `
+            (Join-Path $installBin $name) `
+            -Force -ErrorAction SilentlyContinue
+    }
+}
+if ($DmlOnly) {
+    $installLicenses = Join-Path $installBin "licenses"
+    foreach ($name in @(
+        "NVIDIA-CUDA-13.5.0-LICENSE.txt",
+        "NVIDIA-CUDA-13.5.0-MATH-LIBRARIES-LICENSE.txt",
+        "cuDNN-9.29.0.40-LICENSE.txt",
+        "NVIDIA-TensorRT-11.5.0.63-LICENSE.txt"
+    )) {
+        Remove-Item -LiteralPath `
+            (Join-Path $installLicenses $name) `
             -Force -ErrorAction SilentlyContinue
     }
 }

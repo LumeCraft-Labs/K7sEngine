@@ -14,9 +14,11 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstdint>
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -77,6 +79,27 @@ std::wstring utf8ToWide(const std::string &value) {
             CP_UTF8, MB_ERR_INVALID_CHARS, value.data(),
             static_cast<int>(value.size()), result.data(), length) != length) {
         throwError("failed to convert path to UTF-16");
+    }
+    return result;
+}
+
+std::string wideToUtf8(const std::wstring &value) {
+    if (value.empty()) {
+        return {};
+    }
+    const int length = WideCharToMultiByte(
+        CP_UTF8, WC_ERR_INVALID_CHARS, value.data(),
+        static_cast<int>(value.size()), nullptr, 0,
+        nullptr, nullptr);
+    if (length <= 0) {
+        throwError("path cannot be converted to UTF-8");
+    }
+    std::string result(static_cast<size_t>(length), '\0');
+    if (WideCharToMultiByte(
+            CP_UTF8, WC_ERR_INVALID_CHARS, value.data(),
+            static_cast<int>(value.size()), result.data(),
+            length, nullptr, nullptr) != length) {
+        throwError("failed to convert path to UTF-8");
     }
     return result;
 }
@@ -150,6 +173,39 @@ std::wstring absolutePath(const std::wstring &path) {
 
 std::wstring pathDirectory(const std::wstring &path) {
     return std::filesystem::path(path).parent_path().wstring();
+}
+
+std::wstring environmentVariable(const wchar_t *name) {
+    const DWORD length = GetEnvironmentVariableW(
+        name, nullptr, 0);
+    if (length == 0) {
+        return {};
+    }
+    std::wstring result(
+        static_cast<size_t>(length), L'\0');
+    const DWORD written = GetEnvironmentVariableW(
+        name, result.data(), length);
+    if (written == 0) {
+        return {};
+    }
+    result.resize(written);
+    return result;
+}
+
+uint64_t pathHash(const std::wstring &path) {
+    uint64_t hash = 14695981039346656037ull;
+    for (wchar_t character : path) {
+        if (character >= L'A' && character <= L'Z') {
+            character += L'a' - L'A';
+        }
+        hash ^= static_cast<uint8_t>(character);
+        hash *= 1099511628211ull;
+        hash ^=
+            static_cast<uint8_t>(
+                static_cast<uint16_t>(character) >> 8);
+        hash *= 1099511628211ull;
+    }
+    return hash;
 }
 
 DLL_DIRECTORY_COOKIE addDllDirectory(const std::wstring &directory) {
@@ -892,6 +948,13 @@ struct K7sEngine_Session {
     std::string input_name;
     std::string output_name;
     std::wstring model_path;
+    std::string tensor_rt_log_path;
+    std::ofstream tensor_rt_log;
+    K7sEngine_ProgressCallback progress_callback = nullptr;
+    void *progress_user_data = nullptr;
+    std::mutex tensor_rt_log_mutex;
+    inline static std::mutex ort_log_router_mutex;
+    inline static std::vector<K7sEngine_Session *> active_ort_log_sessions;
     TensorMetadata input_metadata;
     TensorMetadata output_metadata;
     int32_t backend = K7SENGINE_BACKEND_DML;
@@ -1012,6 +1075,129 @@ struct K7sEngine_Session {
         return tensor_allocator ? tensor_allocator : allocator;
     }
 
+    bool usesCudaExecutionPath() const {
+        return backend == K7SENGINE_BACKEND_CUDA ||
+               backend == K7SENGINE_BACKEND_TENSORRT;
+    }
+
+    static const char *loggingSeverityName(
+        OrtLoggingLevel severity) {
+        switch (severity) {
+        case ORT_LOGGING_LEVEL_VERBOSE:
+            return "VERBOSE";
+        case ORT_LOGGING_LEVEL_INFO:
+            return "INFO";
+        case ORT_LOGGING_LEVEL_WARNING:
+            return "WARNING";
+        case ORT_LOGGING_LEVEL_ERROR:
+            return "ERROR";
+        case ORT_LOGGING_LEVEL_FATAL:
+            return "FATAL";
+        default:
+            return "UNKNOWN";
+        }
+    }
+
+    void recordTensorRtMessage(
+        const char *severity,
+        const char *category,
+        const char *code_location,
+        const char *message) {
+        if (!severity) {
+            severity = "INFO";
+        }
+        if (!category) {
+            category = "onnxruntime";
+        }
+        if (!code_location) {
+            code_location = "";
+        }
+        if (!message) {
+            message = "";
+        }
+        std::string line;
+        if (code_location[0]) {
+            line = "[";
+            line += severity;
+            line += "][";
+            line += category;
+            line += "][";
+            line += code_location;
+            line += "] ";
+            line += message;
+        } else {
+            line = "[";
+            line += severity;
+            line += "][";
+            line += category;
+            line += "] ";
+            line += message;
+        }
+        K7sEngine_ProgressCallback callback = nullptr;
+        void *callback_user_data = nullptr;
+        {
+            std::lock_guard lock(tensor_rt_log_mutex);
+            if (tensor_rt_log.is_open()) {
+                tensor_rt_log << line << '\n';
+                tensor_rt_log.flush();
+            }
+            callback = progress_callback;
+            callback_user_data = progress_user_data;
+        }
+        if (callback) {
+            callback(callback_user_data, line.c_str());
+        }
+    }
+
+    void clearProgressCallback() {
+        std::lock_guard lock(tensor_rt_log_mutex);
+        progress_callback = nullptr;
+        progress_user_data = nullptr;
+    }
+
+    static void ORT_API_CALL globalOrtLogger(
+        void *parameter,
+        OrtLoggingLevel severity,
+        const char *category,
+        const char *log_id,
+        const char *code_location,
+        const char *message) {
+        (void)parameter;
+        (void)log_id;
+        const char *severity_name =
+            loggingSeverityName(severity);
+        std::lock_guard lock(ort_log_router_mutex);
+        if (active_ort_log_sessions.empty()) {
+            std::fprintf(
+                stderr, "[ORT][%s][%s] %s\n",
+                severity_name,
+                category ? category : "onnxruntime",
+                message ? message : "");
+            return;
+        }
+        for (K7sEngine_Session *session :
+             active_ort_log_sessions) {
+            session->recordTensorRtMessage(
+                    loggingSeverityName(severity),
+                    category, code_location, message);
+        }
+    }
+
+    void activateOrtLogger() {
+        std::lock_guard lock(ort_log_router_mutex);
+        if (std::find(
+                active_ort_log_sessions.begin(),
+                active_ort_log_sessions.end(), this) ==
+            active_ort_log_sessions.end()) {
+            active_ort_log_sessions.push_back(this);
+        }
+    }
+
+    void deactivateOrtLogger() {
+        std::lock_guard lock(ort_log_router_mutex);
+        std::erase(active_ort_log_sessions, this);
+    }
+
 #ifdef _WIN32
     void cudaStatus(int error, const char *operation) const {
         if (!error) {
@@ -1096,6 +1282,68 @@ struct K7sEngine_Session {
                 cuda_stream_non_blocking),
             "create CUDA compute stream");
     }
+
+    std::string tensorRtCacheDirectory(
+        uint32_t width, uint32_t height) const {
+        std::filesystem::path root =
+            environmentVariable(L"LOCALAPPDATA");
+        if (root.empty()) {
+            root = std::filesystem::temp_directory_path();
+        }
+        const std::wstring normalized_model_path =
+            absolutePath(model_path);
+        const std::filesystem::path cache =
+            root / L"K7sEngine" / L"TensorRT" /
+            L"11.5.0.63" /
+            (L"model-" +
+             std::to_wstring(pathHash(normalized_model_path))) /
+            (L"device-" + std::to_wstring(device_id)) /
+            (std::to_wstring(width) + L"x" +
+             std::to_wstring(height));
+        std::error_code error;
+        if (!std::filesystem::create_directories(cache, error) &&
+            error) {
+            throwError(
+                "failed to create TensorRT engine cache " +
+                wideToUtf8(cache.wstring()) + ": " +
+                error.message());
+        }
+        return wideToUtf8(cache.wstring());
+    }
+
+    void initializeTensorRtLog(
+        uint32_t width, uint32_t height) {
+        const std::string directory =
+            tensorRtCacheDirectory(width, height);
+        const std::filesystem::path log_path =
+            std::filesystem::path(
+                utf8ToWide(directory)) /
+            L"k7se-trt.log";
+        tensor_rt_log.open(
+            log_path,
+            std::ios::out | std::ios::app);
+        if (!tensor_rt_log.is_open()) {
+            throwError(
+                "failed to open TensorRT build log: " +
+                wideToUtf8(log_path.wstring()));
+        }
+        tensor_rt_log_path =
+            wideToUtf8(log_path.wstring());
+        {
+            std::lock_guard lock(tensor_rt_log_mutex);
+            tensor_rt_log
+                << "\n=== TensorRT session model="
+                << wideToUtf8(model_path)
+                << " input=" << width << 'x' << height
+                << " device=" << device_id
+                << " ===\n";
+            tensor_rt_log.flush();
+        }
+        recordTensorRtMessage(
+            "INFO", "K7sEngine", "",
+            ("TensorRT build log: " +
+             tensor_rt_log_path).c_str());
+    }
 #endif
 
     size_t tensorByteCount(
@@ -1154,7 +1402,7 @@ struct K7sEngine_Session {
             !run_options ||
             !*output_value) {
             throwError(
-                "CUDA inference cache is unavailable");
+                "CUDA execution cache is unavailable");
         }
         void *host_input = nullptr;
         void *device_input = nullptr;
@@ -1229,8 +1477,119 @@ struct K7sEngine_Session {
         throwError(message);
     }
 
+    void appendCudaProvider(
+        OrtSessionOptions *options) {
+        OrtCUDAProviderOptionsV2 *cuda_options = nullptr;
+        try {
+            status(api->CreateCUDAProviderOptions(
+                       &cuda_options),
+                   "create ONNX Runtime CUDA provider options");
+            const std::string device =
+                std::to_string(device_id);
+            const char *keys[] = {
+                "device_id",
+                "arena_extend_strategy",
+                "use_tf32",
+            };
+            const char *values[] = {
+                device.c_str(),
+                "kSameAsRequested",
+                "0",
+            };
+            status(api->UpdateCUDAProviderOptions(
+                       cuda_options, keys, values,
+                       std::size(keys)),
+                   "configure ONNX Runtime CUDA provider");
+#ifdef _WIN32
+            if (!cuda_stream) {
+                throwError(
+                    "CUDA compute stream is unavailable");
+            }
+            status(
+                api->UpdateCUDAProviderOptionsWithValue(
+                    cuda_options,
+                    "user_compute_stream",
+                    cuda_stream),
+                "set ONNX Runtime CUDA compute stream");
+#endif
+            status(
+                api->SessionOptionsAppendExecutionProvider_CUDA_V2(
+                    options, cuda_options),
+                "enable CUDA execution provider");
+            api->ReleaseCUDAProviderOptions(cuda_options);
+            cuda_options = nullptr;
+        } catch (...) {
+            if (cuda_options) {
+                api->ReleaseCUDAProviderOptions(cuda_options);
+            }
+            throw;
+        }
+    }
+
+#ifdef _WIN32
+    void appendTensorRtProvider(
+        OrtSessionOptions *options,
+        uint32_t width, uint32_t height) {
+        OrtTensorRTProviderOptionsV2 *trt_options = nullptr;
+        try {
+            status(api->CreateTensorRTProviderOptions(
+                       &trt_options),
+                   "create ONNX Runtime TensorRT provider options");
+            const std::string device =
+                std::to_string(device_id);
+            const std::string cache_directory =
+                tensorRtCacheDirectory(width, height);
+            const char *keys[] = {
+                "device_id",
+                "trt_engine_cache_enable",
+                "trt_engine_cache_path",
+                "trt_timing_cache_enable",
+                "trt_timing_cache_path",
+                "trt_force_sequential_engine_build",
+                "trt_detailed_build_log",
+            };
+            const char *values[] = {
+                device.c_str(),
+                "1",
+                cache_directory.c_str(),
+                "1",
+                cache_directory.c_str(),
+                "1",
+                "1",
+            };
+            status(api->UpdateTensorRTProviderOptions(
+                       trt_options, keys, values,
+                       std::size(keys)),
+                   "configure ONNX Runtime TensorRT provider");
+            if (!cuda_stream) {
+                throwError(
+                    "CUDA compute stream is unavailable");
+            }
+            status(
+                api->UpdateTensorRTProviderOptionsWithValue(
+                    trt_options,
+                    "user_compute_stream",
+                    cuda_stream),
+                "set ONNX Runtime TensorRT compute stream");
+            status(
+                api->SessionOptionsAppendExecutionProvider_TensorRT_V2(
+                    options, trt_options),
+                "enable TensorRT execution provider");
+            api->ReleaseTensorRTProviderOptions(trt_options);
+            trt_options = nullptr;
+        } catch (...) {
+            if (trt_options) {
+                api->ReleaseTensorRTProviderOptions(trt_options);
+            }
+            throw;
+        }
+    }
+#endif
+
     OrtSessionOptions *createSessionOptions(
-        bool enable_provider) {
+        bool enable_provider,
+        uint32_t width = 0,
+        uint32_t height = 0) {
         OrtSessionOptions *options = nullptr;
         try {
             status(api->CreateSessionOptions(&options),
@@ -1254,52 +1613,18 @@ struct K7sEngine_Session {
                     "enable DirectML execution provider");
             } else if (enable_provider &&
                        backend == K7SENGINE_BACKEND_CUDA) {
-                OrtCUDAProviderOptionsV2 *cuda_options = nullptr;
-                try {
-                    status(api->CreateCUDAProviderOptions(
-                               &cuda_options),
-                           "create ONNX Runtime CUDA provider options");
-                    const std::string device =
-                        std::to_string(device_id);
-                    const char *keys[] = {
-                        "device_id",
-                        "arena_extend_strategy",
-                        "use_tf32",
-                    };
-                    const char *values[] = {
-                        device.c_str(),
-                        "kSameAsRequested",
-                        "0",
-                    };
-                    status(api->UpdateCUDAProviderOptions(
-                               cuda_options, keys, values,
-                               std::size(keys)),
-                           "configure ONNX Runtime CUDA provider");
+                appendCudaProvider(options);
+            } else if (enable_provider &&
+                       backend ==
+                           K7SENGINE_BACKEND_TENSORRT) {
 #ifdef _WIN32
-                    if (!cuda_stream) {
-                        throwError(
-                            "CUDA compute stream is unavailable");
-                    }
-                    status(
-                        api->UpdateCUDAProviderOptionsWithValue(
-                            cuda_options,
-                            "user_compute_stream",
-                            cuda_stream),
-                        "set ONNX Runtime CUDA compute stream");
+                appendTensorRtProvider(
+                    options, width, height);
+                appendCudaProvider(options);
+#else
+                throwError(
+                    "TensorRT backend is unavailable");
 #endif
-                    status(
-                        api->SessionOptionsAppendExecutionProvider_CUDA_V2(
-                            options, cuda_options),
-                        "enable CUDA execution provider");
-                    api->ReleaseCUDAProviderOptions(cuda_options);
-                    cuda_options = nullptr;
-                } catch (...) {
-                    if (cuda_options) {
-                        api->ReleaseCUDAProviderOptions(
-                            cuda_options);
-                    }
-                    throw;
-                }
             } else if (!enable_provider) {
                 status(api->SetSessionGraphOptimizationLevel(
                            options, ORT_DISABLE_ALL),
@@ -1584,7 +1909,7 @@ struct K7sEngine_Session {
     void createStaticInferenceSession(
         uint32_t width, uint32_t height) {
         OrtSessionOptions *new_options =
-            createSessionOptions(true);
+            createSessionOptions(true, width, height);
         OrtSession *new_session = nullptr;
         OrtMemoryInfo *new_tensor_memory_info = nullptr;
         OrtAllocator *new_tensor_allocator = nullptr;
@@ -1686,7 +2011,7 @@ struct K7sEngine_Session {
                     "model shape could not be inferred statically");
             }
             OrtAllocator *value_allocator = allocator;
-            if (backend == K7SENGINE_BACKEND_CUDA) {
+            if (usesCudaExecutionPath()) {
                 status(api->CreateMemoryInfo(
                            "CudaPinned",
                            OrtDeviceAllocator,
@@ -1723,7 +2048,7 @@ struct K7sEngine_Session {
                        output_metadata.dimensions.size(),
                        output_metadata.type, &new_output_value),
                    "create static output tensor");
-            if (backend == K7SENGINE_BACKEND_CUDA) {
+            if (usesCudaExecutionPath()) {
                 status(api->CreateTensorAsOrtValue(
                            new_device_allocator,
                            input_metadata.dimensions.data(),
@@ -1829,14 +2154,16 @@ struct K7sEngine_Session {
         }
     }
 
-    void initialize(const K7sEngine_CreateOptions &options) {
+    void initialize(
+        const K7sEngine_CreateOptions &options,
+        K7sEngine_ProgressCallback callback,
+        void *callback_user_data) {
         backend = options.backend;
-        if (backend == K7SENGINE_BACKEND_TENSORRT) {
-            throwError(
-                "TensorRT backend is not implemented in this build");
-        }
+        progress_callback = callback;
+        progress_user_data = callback_user_data;
         if (backend != K7SENGINE_BACKEND_DML &&
-            backend != K7SENGINE_BACKEND_CUDA) {
+            backend != K7SENGINE_BACKEND_CUDA &&
+            backend != K7SENGINE_BACKEND_TENSORRT) {
             throwError("unknown K7sEngine backend");
         }
 #ifndef _WIN32
@@ -1877,28 +2204,56 @@ struct K7sEngine_Session {
         this->thread_count = options.thread_count;
         this->model_path = utf8ToWide(options.model_path);
 #ifdef _WIN32
-        if (backend == K7SENGINE_BACKEND_CUDA) {
+        if (backend == K7SENGINE_BACKEND_TENSORRT &&
+            options.input_width && options.input_height) {
+            initializeTensorRtLog(
+                options.input_width, options.input_height);
+        }
+        if (usesCudaExecutionPath()) {
             initializeCudaRuntime();
         }
 #endif
 
-        status(api->CreateEnv(
-                   ORT_LOGGING_LEVEL_WARNING, "K7sEngine", &env),
-               "create ONNX Runtime environment");
-        status(api->CreateCpuMemoryInfo(
-                   OrtArenaAllocator, OrtMemTypeDefault, &memory_info),
-               "create CPU memory info");
-        status(api->GetAllocatorWithDefaultOptions(&allocator),
-               "get ONNX Runtime allocator");
+        const bool capture_tensor_rt_logs =
+            backend == K7SENGINE_BACKEND_TENSORRT &&
+            tensor_rt_log.is_open();
+        if (capture_tensor_rt_logs) {
+            activateOrtLogger();
+        }
+        try {
+            status(api->CreateEnvWithCustomLogger(
+                       globalOrtLogger, nullptr,
+                       ORT_LOGGING_LEVEL_WARNING,
+                       "K7sEngine", &env),
+                   "create ONNX Runtime environment");
+            status(api->CreateCpuMemoryInfo(
+                       OrtArenaAllocator,
+                       OrtMemTypeDefault, &memory_info),
+                   "create CPU memory info");
+            status(api->GetAllocatorWithDefaultOptions(
+                       &allocator),
+                   "get ONNX Runtime allocator");
 
-        readModelMetadata();
-        if (options.input_width || options.input_height) {
-            if (!options.input_width || !options.input_height) {
-                throwError(
-                    "both static input width and height must be specified");
+            readModelMetadata();
+            if (options.input_width ||
+                options.input_height) {
+                if (!options.input_width ||
+                    !options.input_height) {
+                    throwError(
+                        "both static input width and height must be specified");
+                }
+                createStaticInferenceSession(
+                    options.input_width,
+                    options.input_height);
             }
-            createStaticInferenceSession(
-                options.input_width, options.input_height);
+        } catch (...) {
+            if (capture_tensor_rt_logs) {
+                deactivateOrtLogger();
+            }
+            throw;
+        }
+        if (capture_tensor_rt_logs) {
+            deactivateOrtLogger();
         }
 #endif
     }
@@ -1928,9 +2283,11 @@ K7SENGINE_API const char *K7sEngine_GetLastError(void) {
     return g_last_error.c_str();
 }
 
-K7SENGINE_API int K7sEngine_Create(
+static int createSession(
     const K7sEngine_CreateOptions *options,
-    K7sEngine_Session **session) {
+    K7sEngine_Session **session,
+    K7sEngine_ProgressCallback progress_callback,
+    void *progress_user_data) {
     clearError();
     if (!session) {
         return setError("session output pointer is null",
@@ -1960,15 +2317,38 @@ K7SENGINE_API int K7sEngine_Create(
             K7SENGINE_INVALID_ARGUMENT);
     }
 
+    std::unique_ptr<K7sEngine_Session> result;
     try {
-        auto result = std::make_unique<K7sEngine_Session>();
-        result->initialize(*options);
+        result = std::make_unique<K7sEngine_Session>();
+        result->initialize(
+            *options, progress_callback, progress_user_data);
+        if (result->backend == K7SENGINE_BACKEND_TENSORRT) {
+            result->recordTensorRtMessage(
+                "INFO", "K7sEngine", "",
+                "TensorRT initialization completed");
+        }
+        result->clearProgressCallback();
         *session = result.release();
         return K7SENGINE_OK;
     } catch (const std::bad_alloc &error) {
+        if (result &&
+            result->backend == K7SENGINE_BACKEND_TENSORRT) {
+            result->recordTensorRtMessage(
+                "FATAL", "K7sEngine", "",
+                "TensorRT initialization failed: out of memory");
+        }
         return setError(error, K7SENGINE_OUT_OF_MEMORY);
     } catch (const std::exception &error) {
-        const std::string message = error.what();
+        std::string message = error.what();
+        if (result &&
+            result->backend == K7SENGINE_BACKEND_TENSORRT) {
+            result->recordTensorRtMessage(
+                "FATAL", "K7sEngine", "", message.c_str());
+            if (!result->tensor_rt_log_path.empty()) {
+                message += "; TensorRT build log: ";
+                message += result->tensor_rt_log_path;
+            }
+        }
         const int status =
             message.find("not implemented") !=
                     std::string::npos ||
@@ -1981,8 +2361,24 @@ K7SENGINE_API int K7sEngine_Create(
                               std::string::npos
                     ? K7SENGINE_PROVIDER_ERROR
                     : K7SENGINE_RUNTIME_ERROR;
-        return setError(error, status);
+        return setError(message.c_str(), status);
     }
+}
+
+K7SENGINE_API int K7sEngine_Create(
+    const K7sEngine_CreateOptions *options,
+    K7sEngine_Session **session) {
+    return createSession(options, session, nullptr, nullptr);
+}
+
+K7SENGINE_API int K7sEngine_CreateWithProgress(
+    const K7sEngine_CreateOptions *options,
+    K7sEngine_Session **session,
+    K7sEngine_ProgressCallback progress_callback,
+    void *progress_user_data) {
+    return createSession(
+        options, session,
+        progress_callback, progress_user_data);
 }
 
 K7SENGINE_API void K7sEngine_Destroy(K7sEngine_Session *session) {
@@ -2721,8 +3117,7 @@ void convertTensorToK7sImage(
     const zimg_image_format source_format =
         makeZimgTensorFormat(
             channels, tensor_type,
-            width, height, false,
-            need_alpha);
+            width, height, false, need_alpha);
 
     if (need_alpha) {
         session->reference_storage.allocate(

@@ -143,6 +143,9 @@ typedef struct K7sEngine_ProcessedImage {
     int32_t strides[4];
 } K7sEngine_ProcessedImage;
 
+typedef void (*K7sEngine_ProgressCallback)(
+    void *user_data, const char *message);
+
 K7SENGINE_API uint32_t K7sEngine_GetAbiVersion(void);
 K7SENGINE_API const char *K7sEngine_GetVersion(void);
 K7SENGINE_API const char *K7sEngine_GetLastError(void);
@@ -150,6 +153,12 @@ K7SENGINE_API const char *K7sEngine_GetLastError(void);
 K7SENGINE_API int K7sEngine_Create(
     const K7sEngine_CreateOptions *options,
     K7sEngine_Session **session);
+
+K7SENGINE_API int K7sEngine_CreateWithProgress(
+    const K7sEngine_CreateOptions *options,
+    K7sEngine_Session **session,
+    K7sEngine_ProgressCallback progress_callback,
+    void *progress_user_data);
 
 K7SENGINE_API void K7sEngine_Destroy(K7sEngine_Session *session);
 

@@ -2,6 +2,15 @@
 
 本文档只记录已确认但尚未实现的功能，不代表当前公开接口支持这些参数。
 
+## mpv-pk `vf=k7e` 的 RGB 模型 Dolby Vision 支持
+
+为 `mpv-pk` 的 `vf=k7e` 补充明确的 Dolby Vision 输入处理策略。K7sEngine
+当前 RGB tensor 接口不表达 DOVI reshape 语义，桥接层需要在调用引擎前
+选择正确的图像域，并定义输出时保留 DOVI、转换为 HDR10 或直接不处理。
+
+在该接口完成前，RGB 模型可按旧转换路径继续超分并发出兼容性警告，但
+不应声称输出仍是端到端正确的 Dolby Vision。
+
 ## luma 模型的 chroma 旁路
 
 计划为 `mpv-pk` 的 `vf=k7e` 增加独立参数：

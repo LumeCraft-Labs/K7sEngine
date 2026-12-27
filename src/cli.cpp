@@ -2,6 +2,7 @@
 #include "image_io.hpp"
 
 #include <cerrno>
+#include <chrono>
 #include <cstdlib>
 #include <cstdint>
 #include <cstdio>
@@ -9,6 +10,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -99,6 +101,7 @@ void usage() {
         << "用法：\n"
         << "  k7se version\n"
         << "  k7se inspect --model MODEL.onnx [选项]\n"
+        << "  k7se prepare --model MODEL.onnx --width W --height H [选项]\n"
         << "  k7se upscale INPUT OUTPUT --model MODEL.onnx [选项]\n\n"
         << "选项：\n"
         << "  --backend dml|cuda|trt\n"
@@ -241,8 +244,11 @@ int32_t parseColorRange(const std::string &value) {
     throw std::runtime_error("color-range 必须是 full 或 limited");
 }
 
-CliOptions parseOptions(int argc, char **argv, int start) {
+CliOptions parseOptions(
+    int argc, char **argv, int start,
+    int32_t default_backend = K7SENGINE_BACKEND_DML) {
     CliOptions result;
+    result.backend = default_backend;
     for (int index = start; index < argc; ++index) {
         const std::string option = argv[index];
         if (option == "--model" && index + 1 < argc) {
@@ -528,7 +534,22 @@ void writeRawImage(
     }
 }
 
-K7sEngine_Session *createSession(const CliOptions &options) {
+std::mutex cli_progress_mutex;
+
+void printTensorRtProgress(
+    void *, const char *message) {
+    if (!message || !message[0]) {
+        return;
+    }
+    std::lock_guard lock(cli_progress_mutex);
+    std::cerr << "[TRT] " << message << '\n';
+}
+
+K7sEngine_Session *createSession(
+    const CliOptions &options,
+    uint32_t input_width = 0,
+    uint32_t input_height = 0,
+    bool show_progress = false) {
     const K7sEngine_CreateOptions create_options{
         sizeof(K7sEngine_CreateOptions),
         options.model.c_str(),
@@ -536,17 +557,75 @@ K7sEngine_Session *createSession(const CliOptions &options) {
         options.backend,
         options.device,
         options.threads,
-        0,
-        0,
+        input_width,
+        input_height,
     };
     K7sEngine_Session *session = nullptr;
-    const int status = K7sEngine_Create(&create_options, &session);
+    const int status = show_progress
+        ? K7sEngine_CreateWithProgress(
+              &create_options, &session,
+              printTensorRtProgress, nullptr)
+        : K7sEngine_Create(&create_options, &session);
     if (status != K7SENGINE_OK) {
         throw std::runtime_error(
             std::string("session creation failed: ") +
             K7sEngine_GetLastError());
     }
     return session;
+}
+
+int prepare(const CliOptions &options) {
+    if (options.backend != K7SENGINE_BACKEND_TENSORRT) {
+        throw std::runtime_error(
+            "prepare currently supports --backend trt only");
+    }
+    if ((options.width == 0) != (options.height == 0)) {
+        throw std::runtime_error(
+            "prepare requires both --width and --height, or neither");
+    }
+
+    uint32_t width = options.width;
+    uint32_t height = options.height;
+    if (!width && !height) {
+        K7sEngine_Session *metadata_session =
+            createSession(options);
+        K7sEngine_ModelInfo info{};
+        info.struct_size = sizeof(K7sEngine_ModelInfo);
+        if (K7sEngine_GetModelInfo(
+                metadata_session, &info) != K7SENGINE_OK) {
+            K7sEngine_Destroy(metadata_session);
+            throw std::runtime_error(
+                std::string("model metadata failed: ") +
+                K7sEngine_GetLastError());
+        }
+        K7sEngine_Destroy(metadata_session);
+        if (info.static_input_width <= 0 ||
+            info.static_input_height <= 0 ||
+            info.static_input_width > UINT32_MAX ||
+            info.static_input_height > UINT32_MAX) {
+            throw std::runtime_error(
+                "dynamic model requires --width and --height for prepare");
+        }
+        width = static_cast<uint32_t>(info.static_input_width);
+        height = static_cast<uint32_t>(info.static_input_height);
+    }
+
+    std::cout
+        << "Preparing TensorRT engine: model=" << options.model
+        << " input=" << width << 'x' << height
+        << " device=" << options.device << '\n'
+        << std::flush;
+    const auto started = std::chrono::steady_clock::now();
+    K7sEngine_Session *session =
+        createSession(options, width, height, true);
+    K7sEngine_Destroy(session);
+    const auto elapsed =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - started);
+    std::cout
+        << "TensorRT engine ready; elapsed="
+        << (elapsed.count() / 1000.0) << "s\n";
+    return 0;
 }
 
 int inspect(const CliOptions &options) {
@@ -754,6 +833,10 @@ int main(int argc, char **argv) {
         const std::string command = argv[1];
         if (command == "inspect") {
             return inspect(parseOptions(argc, argv, 2));
+        }
+        if (command == "prepare") {
+            return prepare(parseOptions(
+                argc, argv, 2, K7SENGINE_BACKEND_TENSORRT));
         }
         if (command == "upscale" && argc >= 4) {
             return upscale(

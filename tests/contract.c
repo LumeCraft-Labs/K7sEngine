@@ -3,6 +3,12 @@
 #include <stdio.h>
 #include <string.h>
 
+static void ignore_progress(void *user_data, const char *message)
+{
+    (void)user_data;
+    (void)message;
+}
+
 int main(void)
 {
     if (K7sEngine_GetAbiVersion() != K7SENGINE_ABI_VERSION) {
@@ -11,6 +17,13 @@ int main(void)
     }
     if (strcmp(K7sEngine_GetVersion(), K7SENGINE_VERSION) != 0) {
         fprintf(stderr, "unexpected engine version\n");
+        return 1;
+    }
+    K7sEngine_Session *session = NULL;
+    if (K7sEngine_CreateWithProgress(
+            NULL, &session, ignore_progress, NULL) !=
+        K7SENGINE_INVALID_ARGUMENT) {
+        fprintf(stderr, "progress creation contract failed\n");
         return 1;
     }
 
